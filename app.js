@@ -549,8 +549,12 @@ function renderRecipe(id) {
   if (!r) return go('#/', true);
   const cat = (r.category || '').trim() || 'Övrigt';
   const photos = r.photos || [];
-  const ingHtml = (r.ingredients || []).map((i) =>
-    `<li class="${/:\s*$/.test(i) ? 'heading' : ''}">${highlightUnclear(i)}</li>`).join('');
+  const used = getUsed(id);
+  const ingHtml = (r.ingredients || []).map((text, i) => /:\s*$/.test(text)
+    ? `<li class="heading">${highlightUnclear(text)}</li>`
+    : `<li class="ing-item${used.includes(i) ? ' used' : ''}" data-ing="${i}" role="button" tabindex="0" aria-pressed="${used.includes(i)}">
+        <span class="ing-check" aria-hidden="true">${ui('check', 18)}</span><span class="ing-text">${highlightUnclear(text)}</span>
+      </li>`).join('');
   const stepHtml = (r.steps || []).map((s, i) =>
     `<li><span class="num">${i + 1}</span><span>${highlightUnclear(s)}</span></li>`).join('');
   app().innerHTML = `
@@ -562,13 +566,88 @@ function renderRecipe(id) {
       </div>
       ${photos.length ? `<button class="btn" data-act="show-photos">${ui('image')}Visa originallappen</button>` : ''}
       ${'wakeLock' in navigator ? `<div class="wake-note">${ui('sun', 22)}Skärmen hålls tänd medan receptet är öppet</div>` : ''}
-      ${ingHtml ? `<div class="card"><h2>Ingredienser</h2><ul class="ing-list">${ingHtml}</ul></div>` : ''}
+      ${ingHtml ? `<div class="card">
+        <div class="ing-head"><h2>Ingredienser</h2><button class="link-btn" data-act="reset-used" ${used.length ? '' : 'hidden'}>Visa alla igen</button></div>
+        <p class="small muted" style="margin:4px 0 0">Svep eller tryck på det du har använt.</p>
+        <ul class="ing-list">${ingHtml}</ul></div>` : ''}
       ${stepHtml ? `<div class="stack-lg"><h2>Gör så här</h2><ol class="step-list">${stepHtml}</ol></div>` : ''}
       ${r.notes ? `<div class="card"><h2>Anteckningar</h2><p class="notes" style="margin:8px 0 0">${highlightUnclear(r.notes)}</p></div>` : ''}
       <button class="btn" data-act="recipe-menu" style="margin-top:8px">${ui('ellipsis', 26)}Fler val</button>
     </div>`;
   app().dataset.recipe = id;
+  bindIngredientSwipe(id);
   keepAwake(true);
+}
+
+/* ----- Bocka av använda ingredienser (svep eller tryck) -----
+   Sparas i telefonen i 12 timmar, så att det finns kvar om appen stängs mitt i bakningen. */
+const USED_KEY = 'receptbibeln:used';
+const USED_HOURS = 12;
+function usedStore() {
+  const all = JSON.parse(localStorage.getItem(USED_KEY) || '{}');
+  const limit = Date.now() - USED_HOURS * 3600000;
+  for (const k of Object.keys(all)) if (!all[k] || all[k].at < limit) delete all[k];
+  return all;
+}
+function getUsed(id) { const e = usedStore()[id]; return e ? e.items : []; }
+function setUsed(id, items) {
+  const all = usedStore();
+  if (items.length) all[id] = { at: Date.now(), items }; else delete all[id];
+  localStorage.setItem(USED_KEY, JSON.stringify(all));
+  const reset = $('[data-act="reset-used"]');
+  if (reset) reset.hidden = !items.length;
+}
+function toggleUsed(id, li) {
+  const i = +li.dataset.ing;
+  const items = getUsed(id);
+  const on = !items.includes(i);
+  setUsed(id, on ? [...items, i] : items.filter((x) => x !== i));
+  li.classList.toggle('used', on);
+  li.setAttribute('aria-pressed', String(on));
+}
+
+function bindIngredientSwipe(id) {
+  const list = $('.ing-list');
+  if (!list) return;
+  let g = null; // pågående gest
+  const reset = (li) => { li.style.transform = ''; li.style.opacity = ''; };
+  list.addEventListener('pointerdown', (e) => {
+    const li = e.target.closest('.ing-item');
+    if (!li || (e.pointerType === 'mouse' && e.button !== 0)) return;
+    g = { li, id: e.pointerId, x: e.clientX, y: e.clientY, dx: 0, swiping: false };
+  });
+  list.addEventListener('pointermove', (e) => {
+    if (!g || e.pointerId !== g.id) return;
+    const dx = e.clientX - g.x, dy = e.clientY - g.y;
+    if (!g.swiping) {
+      if (Math.abs(dx) > 12 && Math.abs(dx) > Math.abs(dy) * 1.5) {
+        g.swiping = true;
+        if (g.li.setPointerCapture) g.li.setPointerCapture(e.pointerId);
+        g.li.style.transition = 'none';
+      } else if (Math.abs(dy) > 12) { g = null; return; }
+    }
+    if (g.swiping) {
+      g.dx = dx;
+      g.li.style.transform = `translateX(${dx}px)`;
+      g.li.style.opacity = String(Math.max(0.25, 1 - Math.abs(dx) / 260));
+    }
+  });
+  list.addEventListener('pointerup', (e) => {
+    if (!g || e.pointerId !== g.id) return;
+    const { li, swiping, dx } = g;
+    g = null;
+    li.style.transition = '';
+    if (!swiping) return toggleUsed(id, li);
+    if (Math.abs(dx) < 70) return reset(li);
+    li.style.transform = `translateX(${dx > 0 ? 110 : -110}%)`;
+    li.style.opacity = '0';
+    setTimeout(() => { toggleUsed(id, li); reset(li); }, 180);
+  });
+  list.addEventListener('pointercancel', () => { if (g) { g.li.style.transition = ''; reset(g.li); g = null; } });
+  list.addEventListener('keydown', (e) => {
+    const li = e.target.closest('.ing-item');
+    if (li && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); toggleUsed(id, li); }
+  });
 }
 
 async function recipeMenu() {
@@ -588,6 +667,7 @@ async function recipeMenu() {
     });
     if (!ok) return;
     await dbDelete(id);
+    setUsed(id, []);
     await loadRecipes();
     toast('Receptet är borttaget');
     go('#/', true);
@@ -1123,6 +1203,11 @@ const actions = {
     renderSettings();
   },
   'test-key': testKey,
+  'reset-used': () => {
+    const id = app().dataset.recipe;
+    setUsed(id, []);
+    $$('.ing-item.used').forEach((li) => { li.classList.remove('used'); li.setAttribute('aria-pressed', 'false'); });
+  },
   backup: makeBackup,
   'snooze-backup': () => { settings.backupReminderSnoozed = Date.now(); saveSettings(); renderHome(); },
   restore: () => $('#backup-input').click(),

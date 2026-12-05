@@ -10,6 +10,7 @@ En enkel receptapp för mobilen. Fota ett handskrivet recept, så läser Gemini 
 - **Kategorier skapas automatiskt** utifrån recepten. Gemini väljer i första hand en kategori som redan finns. Ikonen väljs ur ett 50-tal matikoner från [Lucide](https://lucide.dev) som ingår i appen.
 - **Allt sparas i telefonen** (IndexedDB): recept, foton och inställningar. Ingen server och inget konto behövs.
 - **Fungerar utan nät**, utom själva tolkningen av fotot.
+- **Bocka av ingredienser:** i ett recept kan man svepa eller trycka på en ingrediens när den är använd. Den stryks över (tas inte bort) och appen minns det i 12 timmar. "Visa alla igen" återställer listan.
 - **Skärmen hålls tänd** när ett recept är öppet (iOS 18.4 och senare, Chrome på Android).
 - **Säkerhetskopia:** under Inställningar kan man spara en fil med alla recept och foton, till exempel i Filer eller iCloud Drive, och läsa in den igen.
 

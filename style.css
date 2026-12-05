@@ -177,6 +177,14 @@ h2 { margin: 0; font-size: 1.2rem; line-height: 1.25; }
 .ing-list li::before { content: ""; width: 9px; height: 9px; border-radius: 50%; background: var(--accent); flex: none; transform: translateY(-3px); }
 .ing-list li.heading { font-weight: 700; padding-top: 14px; }
 .ing-list li.heading::before { display: none; }
+.ing-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.ing-head .link-btn { padding-right: 0; }
+.ing-item { cursor: pointer; touch-action: pan-y; user-select: none; -webkit-user-select: none; background: var(--card); transition: transform 0.18s ease-out, opacity 0.18s ease-out; min-height: 52px; align-items: center !important; }
+.ing-check { display: none; width: 26px; height: 26px; border-radius: 50%; background: #2E7D32; color: #fff; flex: none; align-items: center; justify-content: center; }
+.ing-item.used::before { display: none; }
+.ing-item.used .ing-check { display: flex; }
+.ing-item.used .ing-text { text-decoration: line-through; text-decoration-thickness: 2px; color: var(--placeholder); }
+.ing-list li.ing-item::before { transform: none; }
 .step-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 16px; }
 .step-list li { display: flex; gap: 14px; align-items: flex-start; font-size: 1.1rem; line-height: 1.5; }
 .num {

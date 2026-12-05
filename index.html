@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="sv">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Receptbibeln</title>
+<meta name="theme-color" content="#FBF7F0">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Receptbibeln">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="img/apple-touch-icon.png">
+<link rel="icon" type="image/png" href="img/icon-192.png">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div id="app" aria-live="polite"></div>
+<div id="overlay-root"></div>
+<div id="toast" role="status" aria-live="polite"></div>
+<input id="camera-input" type="file" accept="image/*" capture="environment" hidden>
+<input id="album-input" type="file" accept="image/*" hidden>
+<input id="backup-input" type="file" accept="application/json,.json" hidden>
+<noscript><p style="padding:24px;font-size:20px">Receptbibeln behöver JavaScript för att fungera.</p></noscript>
+<script src="icons.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

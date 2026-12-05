@@ -1,0 +1,1197 @@
+/* Receptbibeln – en enkel receptapp som läser handskrivna recept med Gemini.
+   Allt sparas i telefonen (IndexedDB). Ingen server behövs. */
+'use strict';
+
+const APP_VERSION = '1.0.0';
+const GEMINI_API = 'https://generativelanguage.googleapis.com/v1beta';
+const DEFAULT_MODEL = 'gemini-flash-latest';
+const FALLBACK_MODEL = 'gemini-flash-lite-latest'; // snabbare, används om den vanliga är överbelastad
+const FIRST_TRY_SECONDS = 30;
+const DEFAULT_ICON = 'utensils';
+const UNCLEAR = '[oläsligt?]';
+const BACKUP_REMIND_DAYS = 30;
+
+/* ================= Hjälpfunktioner ================= */
+const $ = (sel, root = document) => root.querySelector(sel);
+const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const norm = (s) => String(s ?? '').toLocaleLowerCase('sv');
+const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+const hasUnclear = (s) => norm(s).includes('[oläsligt');
+
+function svg(inner, size = 26, extra = '') {
+  return `<svg class="ic" width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" ${extra}>${inner}</svg>`;
+}
+const ui = (name, size) => svg(UI_ICONS[name] || '', size);
+const catIcon = (name, size) => svg((CAT_ICONS[name] || CAT_ICONS[DEFAULT_ICON]).svg, size);
+
+function highlightUnclear(text) {
+  return esc(text).replace(/\[oläsligt\?\]/gi, '<mark class="unclear">[oläsligt?]</mark>');
+}
+
+let toastTimer;
+function toast(msg, ms = 3200) {
+  const t = $('#toast');
+  t.textContent = msg;
+  t.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => t.classList.remove('show'), ms);
+}
+
+/* ================= Inställningar ================= */
+const SETTINGS_KEY = 'receptbibeln:settings';
+const settings = Object.assign(
+  { apiKey: '', model: '', textSize: 'normal', catIcons: {}, lastBackup: 0, backupReminderSnoozed: 0 },
+  JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}')
+);
+function saveSettings() { localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings)); }
+function applyTextSize() {
+  document.documentElement.classList.toggle('text-stor', settings.textSize === 'stor');
+  document.documentElement.classList.toggle('text-extra', settings.textSize === 'extra');
+}
+
+/* ================= Databas (IndexedDB) ================= */
+let dbPromise;
+function db() {
+  return (dbPromise ||= new Promise((resolve, reject) => {
+    const req = indexedDB.open('receptbibeln', 1);
+    req.onupgradeneeded = () => req.result.createObjectStore('recipes', { keyPath: 'id' });
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  }));
+}
+async function tx(mode, fn) {
+  const d = await db();
+  return new Promise((resolve, reject) => {
+    const t = d.transaction('recipes', mode);
+    const req = fn(t.objectStore('recipes'));
+    t.oncomplete = () => resolve(req && req.result);
+    t.onerror = () => reject(t.error);
+    t.onabort = () => reject(t.error);
+  });
+}
+const dbAll = () => tx('readonly', (s) => s.getAll());
+const dbPut = (r) => tx('readwrite', (s) => s.put(r));
+const dbDelete = (id) => tx('readwrite', (s) => s.delete(id));
+
+let recipes = [];
+async function loadRecipes() { recipes = (await dbAll()) || []; }
+const recipeById = (id) => recipes.find((r) => r.id === id);
+const byTitle = (a, b) => (a.title || '').localeCompare(b.title || '', 'sv');
+
+function categories() {
+  const m = new Map();
+  for (const r of recipes) {
+    const c = (r.category || '').trim() || 'Övrigt';
+    m.set(c, (m.get(c) || 0) + 1);
+  }
+  return [...m]
+    .map(([name, count]) => ({ name, count, icon: settings.catIcons[name] || DEFAULT_ICON }))
+    .sort((a, b) => a.name.localeCompare(b.name, 'sv'));
+}
+
+/* ================= Bilder ================= */
+async function loadImage(file) {
+  if ('createImageBitmap' in window) {
+    try { return await createImageBitmap(file, { imageOrientation: 'from-image' }); } catch (e) { /* prova nästa sätt */ }
+  }
+  return new Promise((resolve, reject) => {
+    const url = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = () => { URL.revokeObjectURL(url); resolve(img); };
+    img.onerror = () => { URL.revokeObjectURL(url); reject(new Error('Bilden gick inte att öppna.')); };
+    img.src = url;
+  });
+}
+async function shrinkImage(file, max = 1600) {
+  const img = await loadImage(file);
+  const w = img.width, h = img.height;
+  const scale = Math.min(1, max / Math.max(w, h));
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.round(w * scale);
+  canvas.height = Math.round(h * scale);
+  canvas.getContext('2d').drawImage(img, 0, 0, canvas.width, canvas.height);
+  if (img.close) img.close();
+  return new Promise((resolve, reject) =>
+    canvas.toBlob((b) => (b ? resolve(b) : reject(new Error('Bilden gick inte att spara.'))), 'image/jpeg', 0.85));
+}
+function blobToBase64(blob) {
+  return new Promise((resolve, reject) => {
+    const r = new FileReader();
+    r.onload = () => resolve(String(r.result).split(',')[1]);
+    r.onerror = () => reject(r.error);
+    r.readAsDataURL(blob);
+  });
+}
+async function base64ToBlob(b64, type = 'image/jpeg') {
+  const res = await fetch(`data:${type};base64,${b64}`);
+  return res.blob();
+}
+const urlCache = new WeakMap();
+function blobUrl(blob) {
+  if (!urlCache.has(blob)) urlCache.set(blob, URL.createObjectURL(blob));
+  return urlCache.get(blob);
+}
+
+/* ================= Gemini ================= */
+class AppError extends Error {
+  constructor(title, text, kind) { super(title); this.title = title; this.text = text; this.kind = kind; }
+}
+
+async function geminiFetch(path, body, signal) {
+  if (!settings.apiKey) {
+    throw new AppError('Appen är inte inställd än', 'Det saknas en nyckel för att läsa recept. Den läggs in under Inställningar.', 'nokey');
+  }
+  let res;
+  try {
+    res = await fetch(GEMINI_API + path, {
+      method: body ? 'POST' : 'GET',
+      headers: { 'Content-Type': 'application/json', 'x-goog-api-key': settings.apiKey },
+      body: body ? JSON.stringify(body) : undefined,
+      signal,
+    });
+  } catch (e) {
+    if (e.name === 'AbortError') throw e;
+    throw new AppError('Ingen internetanslutning', 'Kontrollera att telefonen är ansluten till internet och försök igen.', 'offline');
+  }
+  let data = null;
+  try { data = await res.json(); } catch (e) { /* tomt svar */ }
+  if (!res.ok) {
+    const msg = (data && data.error && data.error.message) || '';
+    if (res.status === 429) throw new AppError('Dagens gratiskvot är slut', 'Det går inte att läsa fler recept just nu. Försök igen imorgon – eller skriv in receptet själv.', 'quota');
+    if (res.status === 400 && /api key/i.test(msg)) throw new AppError('Nyckeln fungerar inte', 'Nyckeln till Gemini är fel eller borttagen. Kontrollera den under Inställningar.', 'badkey');
+    if (res.status === 401 || res.status === 403) throw new AppError('Nyckeln fungerar inte', 'Nyckeln till Gemini är fel eller borttagen. Kontrollera den under Inställningar.', 'badkey');
+    if (res.status === 404) throw new AppError('Modellen finns inte', msg, 'nomodel');
+    if (res.status >= 500) throw new AppError('Gemini svarar inte just nu', 'Försök igen om en liten stund.', 'server');
+    throw new AppError('Något gick fel', msg || `Felkod ${res.status}`, 'other');
+  }
+  return data;
+}
+
+async function findWorkingModel(signal) {
+  const data = await geminiFetch('/models?pageSize=200', null, signal);
+  const names = (data.models || [])
+    .filter((m) => (m.supportedGenerationMethods || []).includes('generateContent'))
+    .map((m) => m.name.replace(/^models\//, ''));
+  const version = (n) => parseFloat((n.match(/(\d+(?:\.\d+)?)/) || [0, 0])[1]);
+  const bad = /(tts|image|live|audio|embedding|omni|robotics|computer|learnlm|exp)/;
+  const pick = (list) => list.sort((a, b) => version(b) - version(a))[0];
+  return (
+    (names.includes(DEFAULT_MODEL) && DEFAULT_MODEL) ||
+    pick(names.filter((n) => n.includes('flash') && !n.includes('lite') && !n.includes('preview') && !bad.test(n))) ||
+    pick(names.filter((n) => n.includes('flash') && !bad.test(n))) ||
+    pick(names.filter((n) => n.includes('gemini') && !bad.test(n)))
+  );
+}
+
+/* Försök först med den vanliga modellen. Svarar den inte inom FIRST_TRY_SECONDS, är överbelastad
+   eller har slut på dagens kvot, prova den snabbare reservmodellen. */
+async function callWithFallback(body, userSignal) {
+  const first = settings.model || DEFAULT_MODEL;
+  const attempts = [[first, FIRST_TRY_SECONDS], [FALLBACK_MODEL, 90]];
+  let lastErr;
+  for (let i = 0; i < attempts.length; i++) {
+    let [model, seconds] = attempts[i];
+    if (i > 0 && model === attempts[0][0]) continue;
+    const ctrl = new AbortController();
+    let timedOut = false;
+    const timer = setTimeout(() => { timedOut = true; ctrl.abort(); }, seconds * 1000);
+    const onUserAbort = () => ctrl.abort();
+    if (userSignal) userSignal.addEventListener('abort', onUserAbort);
+    try {
+      try {
+        const data = await geminiFetch(`/models/${model}:generateContent`, body, ctrl.signal);
+        return { data, model };
+      } catch (e) {
+        if (e.kind !== 'nomodel') throw e;
+        model = await findWorkingModel(ctrl.signal);
+        if (!model) throw new AppError('Hittade ingen Gemini-modell', 'Försök igen senare.', 'nomodel');
+        const data = await geminiFetch(`/models/${model}:generateContent`, body, ctrl.signal);
+        return { data, model };
+      }
+    } catch (e) {
+      if (userSignal && userSignal.aborted) throw e;
+      lastErr = timedOut ? new AppError('Gemini svarar inte just nu', 'Det tog för lång tid. Försök igen om en stund.', 'server') : e;
+      const retryable = timedOut || ['server', 'quota', 'nomodel'].includes(e.kind);
+      if (!retryable) throw lastErr;
+    } finally {
+      clearTimeout(timer);
+      if (userSignal) userSignal.removeEventListener('abort', onUserAbort);
+    }
+  }
+  throw lastErr;
+}
+
+function recipePrompt() {
+  const cats = categories().map((c) => c.name);
+  const iconList = Object.entries(CAT_ICONS).map(([k, v]) => `${k} (${v.label})`).join(', ');
+  return `Du skriver av recept från foton. Bilden eller bilderna visar ett recept, oftast handskrivet på svenska, ibland med gammal eller svårläst handstil. Flera bilder är olika sidor av samma recept.
+
+Regler:
+- Skriv av texten troget. Hitta aldrig på ingredienser, mängder eller steg som inte står där.
+- Om ett ord eller en siffra inte går att läsa säkert: skriv ${UNCLEAR} just där. Gissa aldrig på mängder.
+- Behåll mått och förkortningar som de står (dl, msk, tsk, krm, g, st, l). Skriv bråk som ½ och ¼.
+- Rätta uppenbara stavfel men ändra inte innehållet.
+- ingredients: en ingrediens per rad, t.ex. "2 ½ dl socker". Om receptet har delar (t.ex. "Fyllning:") blir rubriken en egen rad som slutar med kolon.
+- steps: tillagningen uppdelad i tydliga steg i rätt ordning, utan numrering i texten. Är texten löpande, dela upp den i naturliga steg utan att lägga till något.
+- notes: tips, anteckningar i marginalen eller vem receptet kommer från. Annars tom sträng.
+- servings: antal portioner eller bitar om det står, t.ex. "4 portioner". Annars tom sträng.
+- category: ${cats.length ? `välj helst en av de befintliga kategorierna: ${cats.join(', ')}.` : 'det finns inga kategorier än.'} Om ingen passar, skapa en ny kort och bred kategori på svenska med stor begynnelsebokstav, t.ex. "Bakning", "Middag", "Efterrätt", "Soppa", "Fisk", "Bröd". Välj hellre en bredare befintlig kategori än att skapa en smal ny.
+- categoryIcon: den ikon som passar kategorin bäst. Tillgängliga ikoner: ${iconList}.
+- isRecipe: false om bilden inte visar något recept.`;
+}
+
+const RECIPE_SCHEMA = {
+  type: 'OBJECT',
+  properties: {
+    isRecipe: { type: 'BOOLEAN' },
+    title: { type: 'STRING' },
+    category: { type: 'STRING' },
+    categoryIcon: { type: 'STRING', enum: Object.keys(CAT_ICONS) },
+    servings: { type: 'STRING' },
+    ingredients: { type: 'ARRAY', items: { type: 'STRING' } },
+    steps: { type: 'ARRAY', items: { type: 'STRING' } },
+    notes: { type: 'STRING' },
+  },
+  required: ['isRecipe', 'title', 'category', 'categoryIcon', 'ingredients', 'steps'],
+};
+
+async function readRecipeFromPhotos(photos, signal) {
+  const parts = [{ text: recipePrompt() }];
+  for (const p of photos) parts.push({ inlineData: { mimeType: 'image/jpeg', data: await blobToBase64(p) } });
+  const body = {
+    contents: [{ role: 'user', parts }],
+    generationConfig: { temperature: 0.1, responseMimeType: 'application/json', responseSchema: RECIPE_SCHEMA },
+  };
+  const { data, model } = await callWithFallback(body, signal);
+  if (settings.model !== model && model !== FALLBACK_MODEL) { settings.model = model; saveSettings(); }
+
+  const cand = data.candidates && data.candidates[0];
+  const text = cand && cand.content && (cand.content.parts || []).map((p) => p.text || '').join('');
+  if (!text) throw new AppError('Receptet gick inte att läsa', 'Försök igen, gärna med mer ljus och hela lappen i bild.', 'empty');
+  let r;
+  try { r = JSON.parse(text); } catch (e) {
+    throw new AppError('Receptet gick inte att läsa', 'Svaret blev konstigt. Försök igen.', 'parse');
+  }
+  if (r.isRecipe === false || !String(r.title || '').trim()) {
+    throw new AppError('Hittade inget recept på bilden', 'Försök igen med mer ljus och hela lappen i bild.', 'norecipe');
+  }
+  const clean = (a) => (Array.isArray(a) ? a : []).map((s) => String(s).trim()).filter(Boolean);
+  return {
+    title: String(r.title || '').trim(),
+    category: String(r.category || '').trim() || 'Övrigt',
+    categoryIcon: CAT_ICONS[r.categoryIcon] ? r.categoryIcon : DEFAULT_ICON,
+    servings: String(r.servings || '').trim(),
+    ingredients: clean(r.ingredients),
+    steps: clean(r.steps).map((s) => s.replace(/^\d+[.)]\s*/, '')),
+    notes: String(r.notes || '').trim(),
+  };
+}
+
+/* ================= Överlägg: ark, dialoger, laddning ================= */
+function overlay(html, cls = 'scrim') {
+  const root = $('#overlay-root');
+  const el = document.createElement('div');
+  el.className = cls;
+  el.innerHTML = html;
+  root.appendChild(el);
+  return el;
+}
+function closeOverlay(el) { if (el && el.parentNode) el.parentNode.removeChild(el); }
+function closeAllOverlays() { $('#overlay-root').innerHTML = ''; }
+
+/* Ark underifrån. buttons: [{label, icon, value, cls}] → Promise med valt värde eller null */
+function sheet(title, buttons, extraHtml = '') {
+  return new Promise((resolve) => {
+    const el = overlay(`
+      <div class="sheet" role="dialog" aria-modal="true" aria-label="${esc(title)}">
+        <div class="grab" aria-hidden="true"></div>
+        <h2>${esc(title)}</h2>
+        ${extraHtml}
+        ${buttons.map((b, i) => `<button class="btn ${b.cls || ''}" data-i="${i}">${b.icon ? ui(b.icon) : ''}${esc(b.label)}</button>`).join('')}
+        <button class="btn btn-dark" data-close>Stäng</button>
+      </div>`);
+    const done = (v) => { closeOverlay(el); resolve(v); };
+    el.addEventListener('click', (e) => {
+      if (e.target === el || e.target.closest('[data-close]')) return done(null);
+      const b = e.target.closest('[data-i]');
+      if (b) done(buttons[+b.dataset.i].value);
+      const pick = e.target.closest('[data-pick]');
+      if (pick) done(pick.dataset.pick);
+    });
+  });
+}
+
+function confirmDialog({ title, text, yes, no = 'Avbryt', danger = false, icon = 'trash-2' }) {
+  return new Promise((resolve) => {
+    const el = overlay(`
+      <div class="dialog" role="alertdialog" aria-modal="true" aria-labelledby="dlg-t">
+        ${danger ? `<div class="round" aria-hidden="true">${ui(icon, 32)}</div>` : ''}
+        <h2 id="dlg-t">${esc(title)}</h2>
+        ${text ? `<p>${esc(text)}</p>` : ''}
+        <button class="btn btn-dark" data-v="no">${esc(no)}</button>
+        <button class="btn ${danger ? 'btn-danger' : ''}" data-v="yes">${esc(yes)}</button>
+      </div>`, 'scrim center');
+    el.addEventListener('click', (e) => {
+      const b = e.target.closest('[data-v]');
+      if (b) { closeOverlay(el); resolve(b.dataset.v === 'yes'); }
+    });
+    setTimeout(() => $('[data-v="no"]', el).focus(), 50);
+  });
+}
+
+function infoDialog(title, text, buttons = [{ label: 'OK', value: true, cls: 'btn-dark' }]) {
+  return new Promise((resolve) => {
+    const el = overlay(`
+      <div class="dialog" role="alertdialog" aria-modal="true" aria-labelledby="dlg-t">
+        <div class="round" aria-hidden="true">${ui('circle-alert', 32)}</div>
+        <h2 id="dlg-t">${esc(title)}</h2>
+        ${text ? `<p>${esc(text)}</p>` : ''}
+        ${buttons.map((b, i) => `<button class="btn ${b.cls || ''}" data-i="${i}">${esc(b.label)}</button>`).join('')}
+      </div>`, 'scrim center');
+    el.addEventListener('click', (e) => {
+      const b = e.target.closest('[data-i]');
+      if (b) { closeOverlay(el); resolve(buttons[+b.dataset.i].value); }
+    });
+  });
+}
+
+function promptDialog({ title, label, value = '', ok = 'Spara' }) {
+  return new Promise((resolve) => {
+    const el = overlay(`
+      <form class="dialog" role="dialog" aria-modal="true" aria-labelledby="dlg-t">
+        <h2 id="dlg-t">${esc(title)}</h2>
+        <label class="lbl" for="dlg-in">${esc(label)}</label>
+        <input id="dlg-in" class="field" type="text" value="${esc(value)}" autocomplete="off">
+        <button class="btn btn-dark" type="submit">${esc(ok)}</button>
+        <button class="btn" type="button" data-cancel>Avbryt</button>
+      </form>`, 'scrim center');
+    const form = $('form', el);
+    form.addEventListener('submit', (e) => {
+      e.preventDefault();
+      const v = $('#dlg-in', el).value.trim();
+      closeOverlay(el);
+      resolve(v || null);
+    });
+    $('[data-cancel]', el).addEventListener('click', () => { closeOverlay(el); resolve(null); });
+    setTimeout(() => { const i = $('#dlg-in', el); i.focus(); i.select(); }, 50);
+  });
+}
+
+function iconPicker(current) {
+  const grid = Object.entries(CAT_ICONS).map(([k, v]) =>
+    `<button data-pick="${esc(k)}" aria-pressed="${k === current}">${catIcon(k, 30)}<span>${esc(v.label)}</span></button>`).join('');
+  return sheet('Välj ikon', [], `<div class="icon-grid">${grid}</div>`);
+}
+
+function photoViewer(photos) {
+  const el = overlay(`
+    <div class="bar"><button class="btn btn-dark" data-close>Stäng</button></div>
+    ${photos.map((p, i) => `<img src="${blobUrl(p)}" alt="Originalfoto ${i + 1}">`).join('')}`, 'viewer');
+  el.addEventListener('click', (e) => { if (e.target.closest('[data-close]')) closeOverlay(el); });
+}
+
+function busyScreen(photo, onCancel) {
+  const el = overlay(`
+    <img src="${blobUrl(photo)}" alt="">
+    <div class="spinner" aria-hidden="true"></div>
+    <h1 style="text-align:center">Läser receptet …</h1>
+    <p class="lead" id="busy-text" style="text-align:center">Det brukar ta några sekunder.<br>Du kan lägga ifrån dig lappen.</p>
+    <div class="spacer"></div>
+    <button class="btn" data-cancel>Avbryt</button>`, 'busy');
+  $('[data-cancel]', el).addEventListener('click', onCancel);
+  const t = setTimeout(() => { const p = $('#busy-text', el); if (p) p.innerHTML = 'Det tar lite längre tid än vanligt.<br>Vänta en liten stund till …'; }, 15000);
+  return el;
+}
+
+/* ================= Skärmen hålls tänd ================= */
+let wakeLock = null;
+let wantWake = false;
+async function keepAwake(on) {
+  wantWake = on;
+  try {
+    if (on && 'wakeLock' in navigator && !wakeLock) {
+      wakeLock = await navigator.wakeLock.request('screen');
+      wakeLock.addEventListener('release', () => { wakeLock = null; });
+    } else if (!on && wakeLock) {
+      await wakeLock.release();
+      wakeLock = null;
+    }
+  } catch (e) { wakeLock = null; }
+}
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible' && wantWake) keepAwake(true);
+});
+
+/* ================= Navigering ================= */
+const app = () => $('#app');
+let homeQuery = '';
+let draft = null; // receptet som håller på att skapas/ändras
+
+function go(hash, replace = false) {
+  if (replace) location.replace(hash); else location.hash = hash;
+}
+
+function route() {
+  closeAllOverlays();
+  keepAwake(false);
+  const h = decodeURIComponent(location.hash.replace(/^#/, '')) || '/';
+  const parts = h.split('/').filter(Boolean);
+  window.scrollTo(0, 0);
+  if (parts[0] === 'kategori' && parts[1]) return renderCategory(parts.slice(1).join('/'));
+  if (parts[0] === 'recept' && parts[1]) return renderRecipe(parts[1]);
+  if (parts[0] === 'andra' && parts[1]) return startEdit(parts[1]);
+  if (parts[0] === 'ny') return renderEditor('ny');
+  if (parts[0] === 'granska') return renderEditor('granska');
+  if (parts[0] === 'installningar') return renderSettings();
+  return renderHome();
+}
+
+/* ================= Startsida ================= */
+function needsBackupReminder() {
+  if (recipes.length < 3) return false;
+  const day = 86400000;
+  const last = Math.max(settings.lastBackup || 0, settings.backupReminderSnoozed || 0);
+  return Date.now() - last > BACKUP_REMIND_DAYS * day;
+}
+
+function renderHome() {
+  app().innerHTML = `
+    <div class="page has-bottombar">
+      <div class="topbar">
+        <h1 class="app-title">Receptbibeln</h1>
+        <a class="icon-btn" href="#/installningar" aria-label="Inställningar">${ui('settings', 28)}</a>
+      </div>
+      ${!settings.apiKey ? `<div class="banner"><strong>Appen är inte helt inställd.</strong>För att kunna fota recept behövs en nyckel. <a class="btn" href="#/installningar">Gå till Inställningar</a></div>` : ''}
+      ${needsBackupReminder() ? `<div class="banner"><strong>Dags för en säkerhetskopia?</strong>Spara en kopia av dina recept så att de inte försvinner om telefonen går sönder.<button class="btn" data-act="backup">${ui('download')}Spara säkerhetskopia</button><button class="link-btn" data-act="snooze-backup">Påminn mig senare</button></div>` : ''}
+      <div id="home-main"></div>
+      <div class="bottombar">
+        <label class="sr-only" for="search">Sök recept</label>
+        <div class="searchbox">
+          ${ui('search', 28)}
+          <input id="search" type="search" placeholder="Sök recept eller ingrediens" value="${esc(homeQuery)}" autocomplete="off" enterkeyhint="search">
+          <button class="clear" data-act="clear-search" aria-label="Töm sökningen" ${homeQuery ? '' : 'hidden'}>${ui('x', 24)}</button>
+        </div>
+        <button class="btn btn-primary" data-act="camera">${ui('camera', 34)}Fota recept</button>
+        <div class="small-links">
+          <a class="link-btn" href="#/ny">Skriv in ett recept själv</a>
+          <button class="link-btn" data-act="album">Välj bild från album</button>
+        </div>
+      </div>
+    </div>`;
+  renderHomeMain();
+  const input = $('#search');
+  input.addEventListener('input', () => {
+    homeQuery = input.value;
+    $('[data-act="clear-search"]').hidden = !homeQuery;
+    renderHomeMain();
+  });
+  input.addEventListener('keydown', (e) => { if (e.key === 'Enter') input.blur(); });
+}
+
+function recipeRow(r) {
+  return `<a class="list-item" href="#/recept/${encodeURIComponent(r.id)}">
+      <span class="grow"><span class="title">${esc(r.title || 'Namnlöst recept')}</span><span class="sub">${esc(r.category || 'Övrigt')}</span></span>
+      ${ui('chevron-right', 24)}
+    </a>`;
+}
+
+function renderHomeMain() {
+  const main = $('#home-main');
+  if (!main) return;
+  const q = norm(homeQuery.trim());
+  if (q) {
+    const words = q.split(/\s+/);
+    const hits = recipes.filter((r) => {
+      const hay = norm([r.title, r.category, r.servings, r.notes, ...(r.ingredients || []), ...(r.steps || [])].join(' '));
+      return words.every((w) => hay.includes(w));
+    }).sort(byTitle);
+    main.innerHTML = `<div class="stack-lg">
+      <h2>${hits.length ? `${hits.length} ${hits.length === 1 ? 'recept' : 'recept'} hittades` : 'Inga recept hittades'}</h2>
+      <div class="list">${hits.map(recipeRow).join('')}</div>
+    </div>`;
+    return;
+  }
+  if (!recipes.length) {
+    main.innerHTML = `<div class="empty-state">
+      <div class="cat-badge">${ui('book-open', 46)}</div>
+      <h2>Välkommen till Receptbibeln!</h2>
+      <p class="lead">Tryck på <strong>Fota recept</strong> längst ner för att lägga in ditt första recept.</p>
+    </div>`;
+    return;
+  }
+  main.innerHTML = `<div class="cat-grid">${categories().map((c) => `
+      <a class="cat-tile" href="#/kategori/${encodeURIComponent(c.name)}">
+        <span class="cat-badge">${catIcon(c.icon, 28)}</span>
+        <span class="cat-name-row"><span class="cat-name">${esc(c.name)}</span><span class="cat-count">${c.count}</span></span>
+      </a>`).join('')}</div>`;
+}
+
+/* ================= Kategori ================= */
+function renderCategory(name) {
+  const list = recipes.filter((r) => ((r.category || '').trim() || 'Övrigt') === name).sort(byTitle);
+  if (!list.length) return go('#/', true);
+  const icon = settings.catIcons[name] || DEFAULT_ICON;
+  app().innerHTML = `
+    <div class="page">
+      <a class="back-link" href="#/">${ui('chevron-left', 26)}Alla kategorier</a>
+      <div class="stack">
+        <div style="display:flex;align-items:center;gap:14px"><span class="cat-badge">${catIcon(icon, 28)}</span><h1>${esc(name)}</h1></div>
+        <span class="muted">${list.length} recept</span>
+      </div>
+      <div class="list">${list.map(recipeRow).join('')}</div>
+    </div>`;
+}
+
+/* ================= Recept ================= */
+function renderRecipe(id) {
+  const r = recipeById(id);
+  if (!r) return go('#/', true);
+  const cat = (r.category || '').trim() || 'Övrigt';
+  const photos = r.photos || [];
+  const ingHtml = (r.ingredients || []).map((i) =>
+    `<li class="${/:\s*$/.test(i) ? 'heading' : ''}">${highlightUnclear(i)}</li>`).join('');
+  const stepHtml = (r.steps || []).map((s, i) =>
+    `<li><span class="num">${i + 1}</span><span>${highlightUnclear(s)}</span></li>`).join('');
+  app().innerHTML = `
+    <div class="page">
+      <a class="back-link" href="#/kategori/${encodeURIComponent(cat)}">${ui('chevron-left', 26)}${esc(cat)}</a>
+      <div class="stack">
+        <span class="kicker">${esc([cat, r.servings].filter(Boolean).join(' · '))}</span>
+        <h1>${highlightUnclear(r.title || 'Namnlöst recept')}</h1>
+      </div>
+      ${photos.length ? `<button class="btn" data-act="show-photos">${ui('image')}Visa originallappen</button>` : ''}
+      ${'wakeLock' in navigator ? `<div class="wake-note">${ui('sun', 22)}Skärmen hålls tänd medan receptet är öppet</div>` : ''}
+      ${ingHtml ? `<div class="card"><h2>Ingredienser</h2><ul class="ing-list">${ingHtml}</ul></div>` : ''}
+      ${stepHtml ? `<div class="stack-lg"><h2>Gör så här</h2><ol class="step-list">${stepHtml}</ol></div>` : ''}
+      ${r.notes ? `<div class="card"><h2>Anteckningar</h2><p class="notes" style="margin:8px 0 0">${highlightUnclear(r.notes)}</p></div>` : ''}
+      <button class="btn" data-act="recipe-menu" style="margin-top:8px">${ui('ellipsis', 26)}Fler val</button>
+    </div>`;
+  app().dataset.recipe = id;
+  keepAwake(true);
+}
+
+async function recipeMenu() {
+  const id = app().dataset.recipe;
+  const r = recipeById(id);
+  if (!r) return;
+  const choice = await sheet('Vad vill du göra med receptet?', [
+    { label: 'Ändra receptet', icon: 'pencil', value: 'edit' },
+    { label: 'Ta bort receptet', icon: 'trash-2', value: 'delete', cls: 'btn-danger' },
+  ]);
+  if (choice === 'edit') go(`#/andra/${encodeURIComponent(id)}`);
+  if (choice === 'delete') {
+    const ok = await confirmDialog({
+      title: `Ta bort ${r.title || 'receptet'}?`,
+      text: 'Receptet och fotot försvinner. Det går inte att ångra.',
+      no: 'Nej, behåll receptet', yes: 'Ja, ta bort', danger: true,
+    });
+    if (!ok) return;
+    await dbDelete(id);
+    await loadRecipes();
+    toast('Receptet är borttaget');
+    go('#/', true);
+  }
+}
+
+/* ================= Fota och läsa ================= */
+let readController = null;
+
+async function handlePhoto(file, { addToDraft = false } = {}) {
+  if (!file) return;
+  let photo;
+  try { photo = await shrinkImage(file); } catch (e) {
+    return infoDialog('Bilden gick inte att öppna', 'Försök ta ett nytt foto.');
+  }
+  const photos = addToDraft && draft ? [...draft.photos, photo] : [photo];
+  await readPhotos(photos, { keepDraft: addToDraft });
+}
+
+async function readPhotos(photos, { keepDraft = false } = {}) {
+  readController = new AbortController();
+  const busy = busyScreen(photos[photos.length - 1], () => readController && readController.abort());
+  try {
+    const result = await readRecipeFromPhotos(photos, readController.signal);
+    closeOverlay(busy);
+    const base = keepDraft && draft ? draft : {};
+    draft = { ...base, ...result, photos, fromPhoto: true, mode: 'granska', dirty: true };
+    if (location.hash === '#/granska') renderEditor('granska'); else go('#/granska');
+  } catch (e) {
+    closeOverlay(busy);
+    if (e.name === 'AbortError') return;
+    const err = e instanceof AppError ? e : new AppError('Något gick fel', String(e.message || e), 'other');
+    const buttons = [];
+    if (['offline', 'server', 'empty', 'parse', 'norecipe', 'other', 'nomodel'].includes(err.kind)) buttons.push({ label: 'Försök igen', value: 'retry', cls: 'btn-dark' });
+    if (['nokey', 'badkey'].includes(err.kind)) buttons.push({ label: 'Gå till Inställningar', value: 'settings', cls: 'btn-dark' });
+    buttons.push({ label: 'Skriv in receptet själv', value: 'manual' });
+    buttons.push({ label: 'Avbryt', value: null });
+    const v = await infoDialog(err.title, err.text, buttons);
+    if (v === 'retry') return readPhotos(photos, { keepDraft });
+    if (v === 'settings') return go('#/installningar');
+    if (v === 'manual') {
+      if (keepDraft && draft) { draft.photos = photos; renderPhotoArea(); return; }
+      draft = { ...emptyDraft({ photos }), mode: 'ny', dirty: true };
+      if (location.hash === '#/ny') renderEditor('ny'); else go('#/ny');
+    }
+  } finally {
+    readController = null;
+  }
+}
+
+/* ================= Redigera (granska / nytt / ändra) ================= */
+function emptyDraft(extra = {}) {
+  return { title: '', category: '', categoryIcon: '', servings: '', ingredients: [], steps: [], notes: '', photos: [], fromPhoto: false, dirty: false, ...extra };
+}
+
+function startEdit(id) {
+  const r = recipeById(id);
+  if (!r) return go('#/', true);
+  if (!draft || draft.id !== id) {
+    draft = { ...emptyDraft(), ...JSON.parse(JSON.stringify({ ...r, photos: [] })), photos: [...(r.photos || [])], mode: 'andra', dirty: false };
+  }
+  renderEditor('andra');
+}
+
+function renderEditor(mode) {
+  if (mode === 'granska' && (!draft || !draft.fromPhoto)) return go('#/', true);
+  if (mode === 'ny' && (!draft || draft.id || draft.fromPhoto || draft.mode !== 'ny')) draft = { ...emptyDraft(), mode: 'ny' };
+  draft.mode = mode;
+  const d = draft;
+  const heading = mode === 'granska' ? 'Stämmer det?' : mode === 'ny' ? 'Nytt recept' : 'Ändra receptet';
+  const lead = mode === 'granska' ? 'Jämför med lappen. Tryck i texten om något behöver ändras.'
+    : mode === 'ny' ? 'Skriv in receptet själv. Du behöver inte fylla i allt.' : 'Tryck i texten för att ändra.';
+  const back = mode === 'andra' ? `#/recept/${encodeURIComponent(d.id)}` : '#/';
+
+  const cats = categories().map((c) => c.name);
+  const catOptions = [...new Set([...cats, ...(d.category ? [d.category] : [])])].sort((a, b) => a.localeCompare(b, 'sv'));
+
+  app().innerHTML = `
+    <div class="page">
+      <button class="back-link" data-act="leave-editor" data-back="${esc(back)}">${ui('chevron-left', 26)}${mode === 'andra' ? 'Tillbaka' : 'Avbryt'}</button>
+      <div class="stack">
+        <h1>${heading}</h1>
+        <p class="lead">${lead}</p>
+      </div>
+
+      <div class="photos" id="photo-area"></div>
+
+      <div class="stack">
+        <label class="lbl" for="f-title">Namn på receptet</label>
+        <input id="f-title" class="field" type="text" value="${esc(d.title)}" placeholder="T.ex. Farmors kålpudding" autocomplete="off" enterkeyhint="next">
+      </div>
+
+      <div class="two-col">
+        <div class="stack">
+          <label class="lbl" for="f-cat">Kategori</label>
+          <div class="select-wrap">
+            <select id="f-cat" class="field">
+              <option value="" ${d.category ? '' : 'selected'}>Välj</option>
+              ${catOptions.map((c) => `<option value="${esc(c)}" ${c === d.category ? 'selected' : ''}>${esc(c)}</option>`).join('')}
+              <option value="__new__">Ny kategori …</option>
+            </select>
+            ${ui('chevron-down', 22)}
+          </div>
+        </div>
+        <div class="stack">
+          <label class="lbl" for="f-serv">Portioner</label>
+          <input id="f-serv" class="field" type="text" value="${esc(d.servings)}" placeholder="T.ex. 4" autocomplete="off">
+        </div>
+      </div>
+
+      <p class="new-cat-note" id="new-cat-note" ${d.category && !cats.includes(d.category) ? '' : 'hidden'}>${ui('info', 18).replace('class="ic"', 'class="ic" style="display:inline;vertical-align:-3px"')} <span>Kategorin är ny och skapas när du sparar.</span></p>
+      <div id="warn-area"></div>
+
+      <div class="stack" id="ing-area"></div>
+      <div class="stack" id="step-area"></div>
+
+      <div class="stack">
+        <label class="lbl" for="f-notes">Anteckningar (valfritt)</label>
+        <textarea id="f-notes" class="field" rows="2" placeholder="T.ex. Från moster Karin. Gott med vaniljsås.">${esc(d.notes)}</textarea>
+      </div>
+
+      <button class="btn btn-primary" data-act="save" style="margin-top:6px">${ui('check', 30)}Spara receptet</button>
+    </div>`;
+
+  renderPhotoArea();
+  renderRows('ing');
+  renderRows('step');
+  updateWarnings();
+  autoGrowAll();
+
+  const title = $('#f-title');
+  title.addEventListener('input', () => { d.title = title.value; d.dirty = true; title.classList.remove('need'); markField(title); updateWarnings(); });
+  markField(title);
+  const serv = $('#f-serv');
+  serv.addEventListener('input', () => { d.servings = serv.value; d.dirty = true; markField(serv); updateWarnings(); });
+  markField(serv);
+  const notes = $('#f-notes');
+  notes.addEventListener('input', () => { d.notes = notes.value; d.dirty = true; autoGrow(notes); updateWarnings(); });
+  const cat = $('#f-cat');
+  cat.addEventListener('change', async () => {
+    if (cat.value === '__new__') {
+      const name = await promptDialog({ title: 'Ny kategori', label: 'Vad ska kategorin heta?', ok: 'Skapa' });
+      if (name) {
+        const nice = name.charAt(0).toLocaleUpperCase('sv') + name.slice(1);
+        d.category = nice;
+        d.categoryIcon = '';
+        d.dirty = true;
+        if (![...cat.options].some((o) => o.value === nice)) {
+          const o = new Option(nice, nice);
+          cat.insertBefore(o, cat.options[cat.options.length - 1]);
+        }
+      }
+      cat.value = d.category || '';
+    } else {
+      d.category = cat.value;
+      d.dirty = true;
+    }
+    $('#new-cat-note').hidden = !d.category || cats.includes(d.category);
+  });
+}
+
+function markField(el) { el.classList.toggle('warn', hasUnclear(el.value)); }
+
+function renderPhotoArea() {
+  const area = $('#photo-area');
+  if (!area || !draft) return;
+  const p = draft.photos || [];
+  if (!p.length) {
+    area.innerHTML = `<button class="btn btn-dashed" data-act="add-photo">${ui('camera')}Lägg till ett foto (valfritt)</button>`;
+    return;
+  }
+  area.innerHTML = `
+    <button class="thumb-btn" data-act="show-draft-photos" aria-label="Visa fotot stort"><img class="thumb" src="${blobUrl(p[0])}" alt=""></button>
+    <div class="photo-actions">
+      <button class="btn" data-act="show-draft-photos">${ui('image', 22)}${p.length > 1 ? `Visa fotona (${p.length})` : 'Visa fotot stort'}</button>
+      ${draft.fromPhoto
+        ? `<button class="btn" data-act="add-page">${ui('camera', 22)}Fota baksidan</button>`
+        : `<button class="btn" data-act="add-photo">${ui('camera', 22)}Lägg till foto</button>`}
+    </div>`;
+}
+
+function renderRows(kind) {
+  const isIng = kind === 'ing';
+  const area = $(isIng ? '#ing-area' : '#step-area');
+  const list = isIng ? draft.ingredients : draft.steps;
+  const rows = list.map((v, i) => `
+    <div class="row-edit">
+      ${isIng ? '' : `<span class="num">${i + 1}</span>`}
+      ${isIng
+        ? `<input class="field" type="text" value="${esc(v)}" data-row="${kind}" data-i="${i}" aria-label="Ingrediens ${i + 1}" autocomplete="off">`
+        : `<textarea class="field" rows="1" data-row="${kind}" data-i="${i}" aria-label="Steg ${i + 1}">${esc(v)}</textarea>`}
+      <button class="row-del" data-act="del-row" data-kind="${kind}" data-i="${i}" aria-label="Ta bort ${isIng ? 'ingrediensen' : 'steget'}">${ui('x', 22)}</button>
+    </div>`).join('');
+  area.innerHTML = `
+    <h2>${isIng ? 'Ingredienser' : 'Gör så här'}</h2>
+    ${rows}
+    <div class="row-edit row-new">
+      ${isIng ? '' : `<span class="num outline">${list.length + 1}</span>`}
+      ${isIng
+        ? `<input class="field" type="text" id="new-${kind}" placeholder="Skriv en ingrediens" aria-label="Ny ingrediens" autocomplete="off" enterkeyhint="enter">`
+        : `<textarea class="field" rows="1" id="new-${kind}" placeholder="${list.length ? 'Skriv nästa steg' : 'Skriv första steget'}" aria-label="Nytt steg"></textarea>`}
+      <button class="row-add" data-act="add-row" data-kind="${kind}" aria-label="Lägg till ${isIng ? 'ingrediens' : 'steg'}">${ui('plus', 30)}</button>
+    </div>
+    ${list.length ? '' : `<p class="small muted" style="margin:0">Skriv och tryck på plus. Då kommer en ny tom rad under.</p>`}`;
+
+  $$('[data-row]', area).forEach((el) => {
+    markField(el);
+    el.addEventListener('input', () => {
+      list[+el.dataset.i] = el.value;
+      draft.dirty = true;
+      markField(el);
+      if (el.tagName === 'TEXTAREA') autoGrow(el);
+      updateWarnings();
+    });
+  });
+  const nw = $(`#new-${kind}`);
+  nw.addEventListener('input', () => { draft.dirty = true; if (nw.tagName === 'TEXTAREA') autoGrow(nw); });
+  nw.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); addRow(kind); }
+  });
+  autoGrowAll(area);
+}
+
+function addRow(kind) {
+  const nw = $(`#new-${kind}`);
+  const v = nw.value.trim();
+  if (!v) { nw.focus(); return; }
+  (kind === 'ing' ? draft.ingredients : draft.steps).push(v);
+  draft.dirty = true;
+  renderRows(kind);
+  updateWarnings();
+  $(`#new-${kind}`).focus();
+}
+
+function commitPendingRows() {
+  for (const kind of ['ing', 'step']) {
+    const nw = $(`#new-${kind}`);
+    const v = nw && nw.value.trim();
+    if (v) (kind === 'ing' ? draft.ingredients : draft.steps).push(v);
+  }
+}
+
+function updateWarnings() {
+  const area = $('#warn-area');
+  if (!area || !draft) return;
+  const all = [draft.title, draft.servings, draft.notes, ...draft.ingredients, ...draft.steps];
+  const n = all.filter(hasUnclear).length;
+  area.innerHTML = n ? `<div class="warn-box">${ui('circle-alert', 24)}<span><strong>Kolla den röda ${n === 1 ? 'raden' : 'raderna'}.</strong> ${n === 1 ? 'Något' : 'Några ord'} gick inte att läsa. Titta på lappen och skriv in det rätta.</span></div>` : '';
+}
+
+function autoGrow(el) { el.style.height = 'auto'; el.style.height = el.scrollHeight + 4 + 'px'; }
+function autoGrowAll(root = document) { $$('textarea.field', root).forEach(autoGrow); }
+
+async function saveDraft() {
+  commitPendingRows();
+  const d = draft;
+  d.title = d.title.trim();
+  if (!d.title) {
+    const t = $('#f-title');
+    t.classList.add('need');
+    t.focus();
+    t.scrollIntoView({ block: 'center' });
+    toast('Skriv ett namn på receptet först');
+    return;
+  }
+  const category = (d.category || '').trim() || 'Övrigt';
+  if (!settings.catIcons[category]) {
+    settings.catIcons[category] = d.categoryIcon && CAT_ICONS[d.categoryIcon] ? d.categoryIcon : guessIcon(category);
+    saveSettings();
+  }
+  const now = Date.now();
+  const existing = d.id ? recipeById(d.id) : null;
+  const r = {
+    id: d.id || uid(),
+    title: d.title,
+    category,
+    servings: (d.servings || '').trim(),
+    ingredients: d.ingredients.map((s) => s.trim()).filter(Boolean),
+    steps: d.steps.map((s) => s.trim()).filter(Boolean),
+    notes: (d.notes || '').trim(),
+    photos: d.photos || [],
+    createdAt: existing ? existing.createdAt : now,
+    updatedAt: now,
+  };
+  try {
+    await dbPut(r);
+  } catch (e) {
+    return infoDialog('Receptet kunde inte sparas', 'Telefonen kan ha fullt minne. Försök igen.');
+  }
+  await loadRecipes();
+  draft = null;
+  toast('Receptet är sparat');
+  go(`#/recept/${encodeURIComponent(r.id)}`, true);
+}
+
+function guessIcon(category) {
+  const c = norm(category);
+  const table = [
+    [/bak|bulle|bröd|limpa|kaka|kakor|småkak/, 'croissant'], [/tårt/, 'cake'], [/efterr|dessert|pudding|paj/, 'dessert'],
+    [/glass/, 'ice-cream-cone'], [/sopp/, 'soup'], [/sallad/, 'salad'], [/fisk|lax|sill/, 'fish'], [/skaldjur|räk/, 'shrimp'],
+    [/kött|biff|fläsk|nöt/, 'beef'], [/kyckling|fågel/, 'drumstick'], [/middag|gryta|varmrätt|lunch/, 'cooking-pot'],
+    [/frukost|ägg/, 'egg'], [/dryck|saft/, 'cup-soda'], [/kaffe/, 'coffee'], [/jul/, 'tree-pine'], [/godis|konfekt/, 'candy'],
+    [/grönsak|vegetar|veg/, 'leafy-green'], [/pizza/, 'pizza'], [/sylt|marmelad|inläg/, 'cherry'], [/smörgås|macka/, 'sandwich'],
+  ];
+  for (const [re, icon] of table) if (re.test(c)) return icon;
+  return DEFAULT_ICON;
+}
+
+async function leaveEditor(target) {
+  if (draft && draft.dirty) {
+    const ok = await confirmDialog({
+      title: 'Sluta utan att spara?',
+      text: 'Det du har skrivit eller fotat försvinner.',
+      no: 'Nej, fortsätt skriva', yes: 'Ja, sluta', danger: true, icon: 'x',
+    });
+    if (!ok) return;
+  }
+  draft = null;
+  go(target, true);
+}
+
+/* ================= Inställningar ================= */
+function renderSettings() {
+  const cats = categories();
+  const lastBackup = settings.lastBackup ? new Date(settings.lastBackup).toLocaleDateString('sv-SE', { day: 'numeric', month: 'long', year: 'numeric' }) : null;
+  app().innerHTML = `
+    <div class="page">
+      <a class="back-link" href="#/">${ui('chevron-left', 26)}Tillbaka</a>
+      <h1>Inställningar</h1>
+
+      <section class="section">
+        <h2>Textstorlek</h2>
+        <div class="seg" role="group" aria-label="Textstorlek">
+          ${[['normal', 'Normal'], ['stor', 'Stor'], ['extra', 'Extra stor']].map(([v, l]) =>
+            `<button data-act="text-size" data-v="${v}" aria-pressed="${settings.textSize === v}">${l}</button>`).join('')}
+        </div>
+      </section>
+
+      <section class="section">
+        <h2>Kategorier</h2>
+        ${cats.length ? `<p class="lead small">Tryck på en kategori för att byta namn, byta ikon eller slå ihop den med en annan.</p>
+        <div class="list">${cats.map((c) => `
+          <button class="list-item" data-act="cat-menu" data-cat="${esc(c.name)}">
+            <span class="cat-badge">${catIcon(c.icon, 26)}</span>
+            <span class="grow"><span class="title">${esc(c.name)}</span><span class="sub">${c.count} recept</span></span>
+            ${ui('chevron-right', 24)}
+          </button>`).join('')}</div>`
+        : `<p class="lead small">Kategorierna skapas automatiskt när du sparar recept.</p>`}
+      </section>
+
+      <section class="section">
+        <h2>Säkerhetskopia</h2>
+        <p class="lead small">Recepten finns bara i den här telefonen. Spara en kopia ibland, t.ex. i Filer eller iCloud Drive.${lastBackup ? ` Senaste kopian: ${esc(lastBackup)}.` : ' Ingen kopia sparad än.'}</p>
+        <button class="btn" data-act="backup">${ui('download')}Spara säkerhetskopia</button>
+        <button class="btn" data-act="restore">${ui('upload')}Läs in säkerhetskopia</button>
+      </section>
+
+      <section class="section">
+        <h2>Nyckel till Gemini</h2>
+        <p class="lead small">Behövs för att läsa recept från foton. ${settings.apiKey ? '<span class="status-ok">En nyckel är inlagd.</span>' : '<span class="status-bad">Ingen nyckel inlagd.</span>'}</p>
+        <label class="lbl" for="f-key">Nyckel</label>
+        <input id="f-key" class="field" type="password" value="${esc(settings.apiKey)}" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Klistra in nyckeln här">
+        <div class="btn-row">
+          <button class="btn" data-act="save-key">Spara</button>
+          <button class="btn" data-act="test-key">Testa</button>
+        </div>
+        <p class="small muted" id="key-status" style="margin:0"></p>
+      </section>
+
+      <section class="section">
+        <h2>Om appen</h2>
+        <p class="small muted" style="margin:0">Receptbibeln ${APP_VERSION}${settings.model ? ` · ${esc(settings.model)}` : ''}<br>
+        ${recipes.length} recept sparade i telefonen.<br>
+        Ikoner: Lucide (ISC-licens). Typsnitt: Atkinson Hyperlegible (OFL).</p>
+      </section>
+    </div>`;
+}
+
+async function catMenu(name) {
+  const choice = await sheet(name, [
+    { label: 'Byt namn', icon: 'pencil', value: 'rename' },
+    { label: 'Byt ikon', icon: 'image', value: 'icon' },
+    { label: 'Slå ihop med en annan kategori', icon: 'refresh-cw', value: 'merge' },
+  ]);
+  if (choice === 'rename') {
+    const nn = await promptDialog({ title: 'Byt namn på kategorin', label: 'Nytt namn', value: name });
+    if (nn && nn !== name) await moveCategory(name, nn);
+  }
+  if (choice === 'icon') {
+    const icon = await iconPicker(settings.catIcons[name] || DEFAULT_ICON);
+    if (icon) { settings.catIcons[name] = icon; saveSettings(); toast('Ikonen är bytt'); }
+  }
+  if (choice === 'merge') {
+    const others = categories().filter((c) => c.name !== name);
+    if (!others.length) return infoDialog('Det finns ingen annan kategori', 'Skapa fler kategorier först.');
+    const target = await sheet(`Flytta alla recept från ${name} till …`, others.map((c) => ({ label: `${c.name} (${c.count})`, value: c.name })));
+    if (target) {
+      const ok = await confirmDialog({ title: `Slå ihop ${name} med ${target}?`, text: `Alla recept i ${name} flyttas till ${target}.`, no: 'Avbryt', yes: 'Ja, slå ihop' });
+      if (ok) await moveCategory(name, target);
+    }
+  }
+  renderSettings();
+}
+
+async function moveCategory(from, to) {
+  for (const r of recipes.filter((x) => ((x.category || '').trim() || 'Övrigt') === from)) {
+    r.category = to;
+    r.updatedAt = Date.now();
+    await dbPut(r);
+  }
+  if (!settings.catIcons[to]) settings.catIcons[to] = settings.catIcons[from] || DEFAULT_ICON;
+  delete settings.catIcons[from];
+  saveSettings();
+  await loadRecipes();
+  toast('Klart');
+}
+
+async function testKey() {
+  const status = $('#key-status');
+  const input = $('#f-key');
+  if (input && input.value.trim() !== settings.apiKey) { settings.apiKey = input.value.trim(); saveSettings(); }
+  status.textContent = 'Testar …';
+  try {
+    const model = await findWorkingModel();
+    if (model) { settings.model = model; saveSettings(); }
+    status.innerHTML = '<span class="status-ok">Nyckeln fungerar!</span>';
+  } catch (e) {
+    status.innerHTML = `<span class="status-bad">${esc(e.title || 'Fel')}</span> ${esc(e.text || e.message || '')}`;
+  }
+}
+
+/* ================= Säkerhetskopia ================= */
+async function makeBackup() {
+  try {
+    const out = { app: 'Receptbibeln', version: 1, exportedAt: new Date().toISOString(), catIcons: settings.catIcons, recipes: [] };
+    for (const r of recipes) {
+      const photos = [];
+      for (const p of r.photos || []) photos.push(await blobToBase64(p));
+      out.recipes.push({ ...r, photos });
+    }
+    const date = new Date().toISOString().slice(0, 10);
+    const name = `receptbibeln-${date}.json`;
+    const blob = new Blob([JSON.stringify(out)], { type: 'application/json' });
+    const file = new File([blob], name, { type: 'application/json' });
+    let saved = false;
+    if (navigator.canShare && navigator.canShare({ files: [file] })) {
+      try {
+        await navigator.share({ files: [file], title: 'Receptbibeln – säkerhetskopia' });
+        saved = true;
+      } catch (e) {
+        if (e.name === 'AbortError') return;
+      }
+    }
+    if (!saved) {
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = name;
+      document.body.appendChild(a);
+      a.click();
+      setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 2000);
+    }
+    settings.lastBackup = Date.now();
+    saveSettings();
+    toast('Säkerhetskopian är klar');
+    route();
+  } catch (e) {
+    infoDialog('Säkerhetskopian misslyckades', String(e.message || e));
+  }
+}
+
+async function restoreBackup(file) {
+  if (!file) return;
+  let data;
+  try { data = JSON.parse(await file.text()); } catch (e) {
+    return infoDialog('Filen gick inte att läsa', 'Välj en säkerhetskopia från Receptbibeln (.json).');
+  }
+  if (!data || data.app !== 'Receptbibeln' || !Array.isArray(data.recipes)) {
+    return infoDialog('Fel sorts fil', 'Det här är ingen säkerhetskopia från Receptbibeln.');
+  }
+  const ok = await confirmDialog({
+    title: `Läsa in ${data.recipes.length} recept?`,
+    text: 'Recept som redan finns i telefonen ersätts med versionen i kopian. Andra recept påverkas inte.',
+    no: 'Avbryt', yes: 'Ja, läs in',
+  });
+  if (!ok) return;
+  for (const r of data.recipes) {
+    const photos = [];
+    for (const p of r.photos || []) photos.push(await base64ToBlob(p));
+    await dbPut({ ...r, photos });
+  }
+  settings.catIcons = { ...(data.catIcons || {}), ...settings.catIcons };
+  saveSettings();
+  await loadRecipes();
+  toast(`${data.recipes.length} recept inlästa`);
+  route();
+}
+
+/* ================= Händelser ================= */
+const actions = {
+  camera: () => { draft = null; $('#camera-input').click(); },
+  album: () => { draft = null; $('#album-input').click(); },
+  'clear-search': () => { homeQuery = ''; const i = $('#search'); i.value = ''; i.dispatchEvent(new Event('input')); i.focus(); },
+  'recipe-menu': recipeMenu,
+  'show-photos': () => { const r = recipeById(app().dataset.recipe); if (r) photoViewer(r.photos || []); },
+  'show-draft-photos': () => draft && photoViewer(draft.photos),
+  'add-page': () => { pendingPhotoMode = 'page'; $('#camera-input').click(); },
+  'add-photo': async () => {
+    const v = await sheet('Lägg till foto', [
+      { label: 'Ta ett foto', icon: 'camera', value: 'camera' },
+      { label: 'Välj från album', icon: 'images', value: 'album' },
+    ]);
+    if (!v) return;
+    pendingPhotoMode = 'attach';
+    $(v === 'camera' ? '#camera-input' : '#album-input').click();
+  },
+  'add-row': (el) => addRow(el.dataset.kind),
+  'del-row': (el) => {
+    const list = el.dataset.kind === 'ing' ? draft.ingredients : draft.steps;
+    list.splice(+el.dataset.i, 1);
+    draft.dirty = true;
+    renderRows(el.dataset.kind);
+    updateWarnings();
+  },
+  save: saveDraft,
+  'leave-editor': (el) => leaveEditor(el.dataset.back),
+  'text-size': (el) => { settings.textSize = el.dataset.v; saveSettings(); applyTextSize(); renderSettings(); },
+  'cat-menu': (el) => catMenu(el.dataset.cat),
+  'save-key': () => {
+    settings.apiKey = $('#f-key').value.trim();
+    settings.model = '';
+    saveSettings();
+    toast(settings.apiKey ? 'Nyckeln är sparad' : 'Nyckeln är borttagen');
+    renderSettings();
+  },
+  'test-key': testKey,
+  backup: makeBackup,
+  'snooze-backup': () => { settings.backupReminderSnoozed = Date.now(); saveSettings(); renderHome(); },
+  restore: () => $('#backup-input').click(),
+};
+
+let pendingPhotoMode = null; // null = nytt recept, 'page' = fler sidor, 'attach' = bara bifoga
+
+document.addEventListener('click', (e) => {
+  const el = e.target.closest('[data-act]');
+  if (!el || !actions[el.dataset.act]) return;
+  e.preventDefault();
+  actions[el.dataset.act](el, e);
+});
+
+async function onPhotoPicked(input) {
+  const file = input.files && input.files[0];
+  input.value = '';
+  const mode = pendingPhotoMode;
+  pendingPhotoMode = null;
+  if (!file) return;
+  if (mode === 'attach' && draft) {
+    try {
+      draft.photos = [...draft.photos, await shrinkImage(file)];
+      draft.dirty = true;
+      renderPhotoArea();
+    } catch (e) { infoDialog('Bilden gick inte att öppna', 'Försök igen.'); }
+    return;
+  }
+  await handlePhoto(file, { addToDraft: mode === 'page' });
+}
+$('#camera-input').addEventListener('change', (e) => onPhotoPicked(e.target));
+$('#album-input').addEventListener('change', (e) => onPhotoPicked(e.target));
+$('#backup-input').addEventListener('change', async (e) => {
+  const f = e.target.files && e.target.files[0];
+  e.target.value = '';
+  await restoreBackup(f);
+});
+
+window.addEventListener('hashchange', () => {
+  if (takeKeyFromLink()) { route(); toast('Nyckeln är sparad – nu kan du fota recept!', 4500); return; }
+  route();
+});
+
+/* ================= Start ================= */
+function takeKeyFromLink() {
+  // Inställningslänk: https://…/#nyckel=XXXX – nyckeln stannar i telefonen och skickas aldrig till webbservern.
+  const m = location.hash.match(/^#nyckel=(.+)$/);
+  if (!m) return false;
+  settings.apiKey = decodeURIComponent(m[1]).trim();
+  settings.model = '';
+  saveSettings();
+  history.replaceState(null, '', location.pathname + location.search + '#/');
+  return true;
+}
+
+async function start() {
+  applyTextSize();
+  const gotKey = takeKeyFromLink();
+  try {
+    await loadRecipes();
+  } catch (e) {
+    app().innerHTML = `<div class="page"><h1>Något gick fel</h1><p class="lead">Recepten kunde inte öppnas. Starta om appen. (${esc(e.message || e)})</p></div>`;
+    return;
+  }
+  if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
+  route();
+  if (gotKey) toast('Nyckeln är sparad – nu kan du fota recept!', 4500);
+  if ('serviceWorker' in navigator && location.protocol === 'https:') {
+    navigator.serviceWorker.register('sw.js').catch(() => {});
+  }
+}
+start();

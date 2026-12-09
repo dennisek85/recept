@@ -283,7 +283,7 @@ select.field { appearance: none; -webkit-appearance: none; background-image: non
   animation: pop 0.15s ease-out;
 }
 .dialog h2 { text-align: center; font-size: 1.3rem; }
-.dialog p { margin: 0 0 6px; text-align: center; color: var(--muted); }
+.dialog p { margin: 0 0 6px; text-align: center; color: var(--muted); overflow-wrap: anywhere; }
 .dialog .round { align-self: center; width: 64px; height: 64px; border-radius: 50%; background: #FBE3DC; color: var(--danger); display: flex; align-items: center; justify-content: center; }
 .icon-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
 .icon-grid button {
@@ -325,3 +325,8 @@ select.field { appearance: none; -webkit-appearance: none; background-image: non
 @keyframes up { from { transform: translateY(40px); } }
 @keyframes pop { from { transform: scale(0.96); opacity: 0; } }
 @media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } .spinner { animation: spin 2s linear infinite !important; } }
+
+/* Familjen */
+.sync-status { display: flex; align-items: flex-start; gap: 8px; margin: 0; }
+.sync-status .ic { flex: none; margin-top: 2px; }
+div.list-item { cursor: default; }

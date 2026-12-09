@@ -82,6 +82,9 @@ function secret() {
 const b64u = (buf) => Buffer.from(buf).toString('base64url');
 const sign = (data) => b64u(crypto.createHmac('sha256', secret()).update(data).digest());
 
+/* Koden räcker för att gå med: alla som har den delar på samma medlem. */
+export const FAMILY = { id: 'familjen', name: 'Familjen' };
+
 export function makeToken(member) {
   const data = b64u(JSON.stringify({ i: member.id, n: member.name }));
   return `v1.${data}.${sign(data)}`;
@@ -98,6 +101,8 @@ export function requireMember(req) {
   const [, data, sig] = m[1].split('.');
   if (!safeEqual(sig, sign(data))) throw new HttpError(401, 'not-member', 'Inbjudan gäller inte längre');
   const p = JSON.parse(Buffer.from(data, 'base64url').toString('utf8'));
+  // Alla delar på samma medlem. Nycklar från äldre versioner (egna medlemmar med namn) gäller inte längre.
+  if (p.i !== FAMILY.id) throw new HttpError(401, 'not-member', 'Inbjudan gäller inte längre');
   return { id: p.i, name: p.n };
 }
 

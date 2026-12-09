@@ -2,7 +2,7 @@
    Recepten delas med familjen via en liten server. Man kommer igång med en inbjudningskod. */
 'use strict';
 
-const APP_VERSION = '2.2.0';
+const APP_VERSION = '2.3.0';
 /* Familjens server på Vercel. Appen på GitHub Pages använder den här adressen,
    appen på Vercel använder sin egen. Ändra om Vercel-projektet får en annan adress. */
 const HOSTED_SERVER = 'https://receptbibeln.vercel.app';
@@ -495,46 +495,40 @@ function takeInviteFromLink() {
 }
 
 function renderJoin() {
-  if (joined()) { toast('Du är redan med i familjen'); return go('#/', true); }
+  if (joined()) return go('#/', true);
   const mine = recipes.filter((r) => !r.ownerId).length;
   const fromLink = !!settings.pendingInvite;
   app().innerHTML = `
     <div class="page">
       <div class="empty-state" style="padding-top:12px">
         <div class="cat-badge">${ui('users', 46)}</div>
-        <h1>Välkommen till familjens Receptbibel!</h1>
-        <p class="lead">${fromLink ? 'Skriv ditt namn så att de andra ser vem som har lagt in vilket recept.' : 'Appen är för familjen. Skriv koden du har fått och ditt namn. Det behöver du bara göra en gång.'}</p>
+        <h1>Välkommen till Receptbibeln</h1>
+        <p class="lead">Appen är för familjen. Skriv koden du har fått. Det behöver du bara göra en gång.</p>
       </div>
       <div class="stack">
         <label class="lbl" for="f-code">Inbjudningskod</label>
-        <input id="f-code" class="field" type="text" value="${esc(settings.pendingInvite || '')}" placeholder="Koden du har fått" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" enterkeyhint="next">
-      </div>
-      <div class="stack">
-        <label class="lbl" for="f-name">Ditt namn</label>
-        <input id="f-name" class="field" type="text" value="${esc(me().name || '')}" placeholder="T.ex. Birgitta" autocomplete="given-name" enterkeyhint="go">
+        <input id="f-code" class="field" type="text" value="${esc(settings.pendingInvite || '')}" placeholder="Koden du har fått" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" enterkeyhint="go">
       </div>
       ${mine ? `<p class="lead small">Dina ${mine} recept i telefonen finns kvar och delas med familjen.</p>` : ''}
       <button class="btn btn-primary" data-act="join">${ui('check', 30)}Gå med</button>
     </div>`;
-  const code = $('#f-code');
-  const name = $('#f-name');
-  code.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); name.focus(); } });
-  name.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); joinFamily(); } });
+  $('#f-code').addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); joinFamily(); } });
+  // Kom man hit via en inbjudningslänk finns koden redan: gå med direkt.
+  if (fromLink) joinFamily();
 }
 
+let joining = false;
 async function joinFamily() {
   const codeInput = $('#f-code');
-  const input = $('#f-name');
+  if (!codeInput || joining) return;
   const code = codeInput.value.trim();
-  const name = input.value.trim();
   codeInput.classList.toggle('need', !code);
-  input.classList.toggle('need', !!code && !name);
   if (!code) { codeInput.focus(); toast('Skriv inbjudningskoden först'); return; }
-  if (!name) { input.focus(); toast('Skriv ditt namn också'); return; }
   const btn = $('[data-act="join"]');
+  joining = true;
   btn.disabled = true;
   try {
-    const data = await apiJson('/api/join', { method: 'POST', json: { code, name } });
+    const data = await apiJson('/api/join', { method: 'POST', json: { code } });
     settings.member = { token: data.token, id: data.member.id, name: data.member.name };
     settings.inviteCode = code;
     delete settings.pendingInvite;
@@ -542,14 +536,18 @@ async function joinFamily() {
     await applyFamily(data.family);
     const mine = recipes.filter((r) => !r.ownerId).length;
     go('#/', true);
-    toast(mine ? `Välkommen, ${data.member.name}! Dina recept skickas till familjen …` : `Välkommen, ${data.member.name}! Nu kan du fota recept.`, 4500);
+    toast(mine ? 'Välkommen! Dina recept skickas till familjen …' : 'Välkommen! Nu kan du fota recept.', 4500);
     await sync();
     if (mine) toast('Klart! Nu delar du recept med familjen.', 4000);
     refreshView();
   } catch (e) {
-    btn.disabled = false;
-    if (e.kind === 'badinvite') { codeInput.classList.add('need'); codeInput.focus(); }
+    // En kod från en gammal länk ska inte prövas om och om igen.
+    if (settings.pendingInvite) { delete settings.pendingInvite; saveSettings(); }
+    if (btn.isConnected) btn.disabled = false;
+    if (e.kind === 'badinvite' && codeInput.isConnected) { codeInput.classList.add('need'); codeInput.focus(); }
     infoDialog(e.title || 'Något gick fel', e.text || String(e.message || e));
+  } finally {
+    joining = false;
   }
 }
 
@@ -1313,17 +1311,9 @@ function renderSettings() {
 function familySection() {
   if (!joined()) return '';
   const waiting = recipes.filter(needsPush).length + (settings.pendingDeletes || []).length;
-  const counts = new Map();
-  for (const r of recipes) counts.set(r.ownerId, (counts.get(r.ownerId) || 0) + 1);
-  const members = [...(settings.members || [])].sort((a, b) => a.name.localeCompare(b.name, 'sv'));
   return `<section class="section">
         <h2>Familjen</h2>
-        <p class="lead small">Du är med som <strong>${esc(me().name)}</strong>. Alla i familjen ser varandras recept, men bara den som har lagt in ett recept kan ändra det.</p>
-        <div class="list">${members.map((m) => `
-          <div class="list-item">
-            <span class="cat-badge">${ui('users', 24)}</span>
-            <span class="grow"><span class="title">${esc(m.name)}${m.id === me().id ? ' (du)' : ''}</span><span class="sub">${counts.get(m.id) || 0} recept</span></span>
-          </div>`).join('')}</div>
+        <p class="lead small">Alla som har inbjudningskoden ser samma recept, och alla kan lägga till, ändra och ta bort recept.</p>
         <button class="btn" data-act="invite">${ui('user-plus')}Bjud in någon</button>
         <p class="small muted sync-status">${waiting
           ? `${ui('cloud-off', 20)} ${waiting} ${waiting === 1 ? 'ändring väntar' : 'ändringar väntar'} på att skickas. Det sker av sig självt när telefonen har internet.`

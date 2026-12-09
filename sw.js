@@ -1,6 +1,6 @@
 /* Receptbibeln – service worker. Sparar appens filer i telefonen så att den startar utan nät.
    Byt CACHE-versionen när appen uppdateras. Recepten ligger i IndexedDB och påverkas inte. */
-const CACHE = 'receptbibeln-v5';
+const CACHE = 'receptbibeln-v6';
 const FILES = [
   './', './index.html', './style.css', './app.js', './icons.js', './manifest.webmanifest',
   './fonts/atkinson-hyperlegible-latin-400-normal.woff2', './fonts/atkinson-hyperlegible-latin-700-normal.woff2',

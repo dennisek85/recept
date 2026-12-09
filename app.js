@@ -1,13 +1,12 @@
 /* Receptbibeln – en enkel receptapp som läser handskrivna recept med Gemini.
-   Allt sparas i telefonen (IndexedDB). Ingen server behövs. */
+   Recepten delas med familjen via en liten server. Man kommer igång med en inbjudningskod. */
 'use strict';
 
-const APP_VERSION = '2.0.0';
+const APP_VERSION = '2.1.0';
 /* Familjens server på Vercel. Appen på GitHub Pages använder den här adressen,
    appen på Vercel använder sin egen. Ändra om Vercel-projektet får en annan adress. */
 const HOSTED_SERVER = 'https://receptbibeln.vercel.app';
 const API = /\.github\.io$/.test(location.hostname) ? HOSTED_SERVER : '';
-const GEMINI_API = 'https://generativelanguage.googleapis.com/v1beta';
 const DEFAULT_MODEL = 'gemini-flash-latest';
 const FALLBACK_MODEL = 'gemini-flash-lite-latest'; // snabbare, används om den vanliga är överbelastad
 const FIRST_TRY_SECONDS = 30;
@@ -45,7 +44,7 @@ function toast(msg, ms = 3200) {
 /* ================= Inställningar ================= */
 const SETTINGS_KEY = 'receptbibeln:settings';
 const settings = Object.assign(
-  { apiKey: '', model: '', textSize: 'normal', catIcons: {}, lastBackup: 0, backupReminderSnoozed: 0,
+  { model: '', textSize: 'normal', catIcons: {}, lastBackup: 0, backupReminderSnoozed: 0,
     member: null, inviteCode: '', syncEtag: '', members: [], pendingDeletes: [], lastSync: 0 },
   JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}')
 );
@@ -147,35 +146,12 @@ class AppError extends Error {
   constructor(title, text, kind) { super(title); this.title = title; this.text = text; this.kind = kind; }
 }
 
+/* Fotot läses via familjens server, som har nyckeln till Gemini. Telefonen behöver bara inbjudningskoden. */
 async function geminiFetch(path, body, signal) {
-  if (joined()) return geminiViaServer(path, body, signal);
-  if (!settings.apiKey) {
-    throw new AppError('Appen är inte inställd än', 'Det saknas en nyckel för att läsa recept. Den läggs in under Inställningar.', 'nokey');
+  if (!joined()) {
+    throw new AppError('Skriv din inbjudningskod först', 'För att appen ska kunna läsa recept från foton behöver du skriva in din inbjudningskod. Det gör du bara en gång.', 'notjoined');
   }
-  let res;
-  try {
-    res = await fetch(GEMINI_API + path, {
-      method: body ? 'POST' : 'GET',
-      headers: { 'Content-Type': 'application/json', 'x-goog-api-key': settings.apiKey },
-      body: body ? JSON.stringify(body) : undefined,
-      signal,
-    });
-  } catch (e) {
-    if (e.name === 'AbortError') throw e;
-    throw new AppError('Ingen internetanslutning', 'Kontrollera att telefonen är ansluten till internet och försök igen.', 'offline');
-  }
-  let data = null;
-  try { data = await res.json(); } catch (e) { /* tomt svar */ }
-  if (!res.ok) {
-    const msg = (data && data.error && data.error.message) || '';
-    if (res.status === 429) throw new AppError('Dagens gratiskvot är slut', 'Det går inte att läsa fler recept just nu. Försök igen imorgon – eller skriv in receptet själv.', 'quota');
-    if (res.status === 400 && /api key/i.test(msg)) throw new AppError('Nyckeln fungerar inte', 'Nyckeln till Gemini är fel eller borttagen. Kontrollera den under Inställningar.', 'badkey');
-    if (res.status === 401 || res.status === 403) throw new AppError('Nyckeln fungerar inte', 'Nyckeln till Gemini är fel eller borttagen. Kontrollera den under Inställningar.', 'badkey');
-    if (res.status === 404) throw new AppError('Modellen finns inte', msg, 'nomodel');
-    if (res.status >= 500) throw new AppError('Gemini svarar inte just nu', 'Försök igen om en liten stund.', 'server');
-    throw new AppError('Något gick fel', msg || `Felkod ${res.status}`, 'other');
-  }
-  return data;
+  return geminiViaServer(path, body, signal);
 }
 
 async function findWorkingModel(signal) {
@@ -330,7 +306,7 @@ async function apiJson(path, opts) {
     const msg = (data && data.error && data.error.message) || `Felkod ${res.status}`;
     if (code === 'not-member') throw new AppError('Du behöver gå med i familjen igen', 'Be om en ny inbjudningslänk.', 'notmember');
     if (code === 'not-owner') throw new AppError('Det är inte ditt recept', msg, 'notowner');
-    if (code === 'bad-invite') throw new AppError('Inbjudan fungerar inte', 'Länken är gammal eller fel. Be om en ny inbjudningslänk.', 'badinvite');
+    if (code === 'bad-invite') throw new AppError('Koden stämmer inte', 'Kontrollera att du har skrivit koden rätt och försök igen.', 'badinvite');
     if (res.status === 404 && !code) throw new AppError('Servern hittades inte', 'Familjens server är inte igång än.', 'noserver');
     throw new AppError('Något gick fel', msg, res.status >= 500 ? 'server' : 'other');
   }
@@ -520,48 +496,61 @@ function takeInviteFromLink() {
 
 function renderJoin() {
   if (joined()) { toast('Du är redan med i familjen'); return go('#/', true); }
-  if (!settings.pendingInvite) return go('#/', true);
   const mine = recipes.filter((r) => !r.ownerId).length;
+  const fromLink = !!settings.pendingInvite;
   app().innerHTML = `
     <div class="page">
       <div class="empty-state" style="padding-top:12px">
         <div class="cat-badge">${ui('users', 46)}</div>
         <h1>Välkommen till familjens Receptbibel!</h1>
-        <p class="lead">Här delar ni recept med varandra. Skriv ditt namn så att de andra ser vem som har lagt in vilket recept.</p>
+        <p class="lead">${fromLink ? 'Skriv ditt namn så att de andra ser vem som har lagt in vilket recept.' : 'Skriv koden du har fått och ditt namn. Det behöver du bara göra en gång.'}</p>
+      </div>
+      <div class="stack">
+        <label class="lbl" for="f-code">Inbjudningskod</label>
+        <input id="f-code" class="field" type="text" value="${esc(settings.pendingInvite || '')}" placeholder="Koden du har fått" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" enterkeyhint="next">
       </div>
       <div class="stack">
         <label class="lbl" for="f-name">Ditt namn</label>
         <input id="f-name" class="field" type="text" value="${esc(me().name || '')}" placeholder="T.ex. Birgitta" autocomplete="given-name" enterkeyhint="go">
       </div>
-      ${mine ? `<p class="lead small">Dina ${mine} recept i telefonen delas också med familjen.</p>` : ''}
+      ${mine ? `<p class="lead small">Dina ${mine} recept i telefonen finns kvar och delas med familjen.</p>` : ''}
       <button class="btn btn-primary" data-act="join">${ui('check', 30)}Gå med</button>
-      <a class="link-btn" href="#/" style="align-self:center">Inte nu</a>
+      <button class="link-btn" data-act="skip-join" style="align-self:center">Inte nu</button>
     </div>`;
-  const input = $('#f-name');
-  input.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); joinFamily(); } });
+  const code = $('#f-code');
+  const name = $('#f-name');
+  code.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); name.focus(); } });
+  name.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); joinFamily(); } });
 }
 
 async function joinFamily() {
+  const codeInput = $('#f-code');
   const input = $('#f-name');
+  const code = codeInput.value.trim();
   const name = input.value.trim();
-  if (!name) { input.classList.add('need'); input.focus(); toast('Skriv ditt namn först'); return; }
+  codeInput.classList.toggle('need', !code);
+  input.classList.toggle('need', !!code && !name);
+  if (!code) { codeInput.focus(); toast('Skriv inbjudningskoden först'); return; }
+  if (!name) { input.focus(); toast('Skriv ditt namn också'); return; }
   const btn = $('[data-act="join"]');
   btn.disabled = true;
   try {
-    const data = await apiJson('/api/join', { method: 'POST', json: { code: settings.pendingInvite, name } });
+    const data = await apiJson('/api/join', { method: 'POST', json: { code, name } });
     settings.member = { token: data.token, id: data.member.id, name: data.member.name };
-    settings.inviteCode = settings.pendingInvite;
+    settings.inviteCode = code;
     delete settings.pendingInvite;
+    delete settings.joinSkipped;
     saveSettings();
     await applyFamily(data.family);
     const mine = recipes.filter((r) => !r.ownerId).length;
     go('#/', true);
-    toast(mine ? `Välkommen, ${data.member.name}! Dina recept skickas till familjen …` : `Välkommen, ${data.member.name}!`, 4500);
+    toast(mine ? `Välkommen, ${data.member.name}! Dina recept skickas till familjen …` : `Välkommen, ${data.member.name}! Nu kan du fota recept.`, 4500);
     await sync();
     if (mine) toast('Klart! Nu delar du recept med familjen.', 4000);
     refreshView();
   } catch (e) {
     btn.disabled = false;
+    if (e.kind === 'badinvite') { codeInput.classList.add('need'); codeInput.focus(); }
     infoDialog(e.title || 'Något gick fel', e.text || String(e.message || e));
   }
 }
@@ -741,7 +730,7 @@ function renderHome() {
         <h1 class="app-title">Receptbibeln</h1>
         <a class="icon-btn" href="#/installningar" aria-label="Inställningar">${ui('settings', 28)}</a>
       </div>
-      ${!settings.apiKey && !joined() ? `<div class="banner"><strong>Appen är inte helt inställd.</strong>För att kunna fota recept behöver du en inbjudningslänk till familjens Receptbibel. Be den som sköter appen om en.</div>` : ''}
+      ${!joined() ? `<div class="banner"><strong>Skriv din inbjudningskod</strong>Då kan du fota recept och dela dem med familjen. Det gör du bara en gång.<button class="btn btn-dark" data-act="enter-code">${ui('users')}Jag har en inbjudningskod</button></div>` : ''}
       ${needsBackupReminder() ? `<div class="banner"><strong>Dags för en säkerhetskopia?</strong>Spara en kopia av dina recept så att de inte försvinner om telefonen går sönder.<button class="btn" data-act="backup">${ui('download')}Spara säkerhetskopia</button><button class="link-btn" data-act="snooze-backup">Påminn mig senare</button></div>` : ''}
       <div id="home-main"></div>
       <div class="bottombar">
@@ -987,12 +976,12 @@ async function readPhotos(photos, { keepDraft = false } = {}) {
     const err = e instanceof AppError ? e : new AppError('Något gick fel', String(e.message || e), 'other');
     const buttons = [];
     if (['offline', 'server', 'empty', 'parse', 'norecipe', 'other', 'nomodel'].includes(err.kind)) buttons.push({ label: 'Försök igen', value: 'retry', cls: 'btn-dark' });
-    if (['nokey', 'badkey'].includes(err.kind)) buttons.push({ label: 'Gå till Inställningar', value: 'settings', cls: 'btn-dark' });
+    if (err.kind === 'notjoined') buttons.push({ label: 'Skriv inbjudningskod', value: 'join', cls: 'btn-dark' });
     buttons.push({ label: 'Skriv in receptet själv', value: 'manual' });
     buttons.push({ label: 'Avbryt', value: null });
     const v = await infoDialog(err.title, err.text, buttons);
     if (v === 'retry') return readPhotos(photos, { keepDraft });
-    if (v === 'settings') return go('#/installningar');
+    if (v === 'join') return go('#/ga-med');
     if (v === 'manual') {
       if (keepDraft && draft) { draft.photos = photos; renderPhotoArea(); return; }
       draft = { ...emptyDraft({ photos }), mode: 'ny', dirty: true };
@@ -1315,18 +1304,6 @@ function renderSettings() {
         <button class="btn" data-act="restore">${ui('upload')}Läs in säkerhetskopia</button>
       </section>
 
-      ${joined() ? '' : `<section class="section">
-        <h2>Nyckel till Gemini</h2>
-        <p class="lead small">Behövs för att läsa recept från foton. ${settings.apiKey ? '<span class="status-ok">En nyckel är inlagd.</span>' : '<span class="status-bad">Ingen nyckel inlagd.</span>'}</p>
-        <label class="lbl" for="f-key">Nyckel</label>
-        <input id="f-key" class="field" type="password" value="${esc(settings.apiKey)}" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Klistra in nyckeln här">
-        <div class="btn-row">
-          <button class="btn" data-act="save-key">Spara</button>
-          <button class="btn" data-act="test-key">Testa</button>
-        </div>
-        <p class="small muted" id="key-status" style="margin:0"></p>
-      </section>`}
-
       <section class="section">
         <h2>Om appen</h2>
         <p class="small muted" style="margin:0">Receptbibeln ${APP_VERSION}${settings.model ? ` · ${esc(settings.model)}` : ''}<br>
@@ -1340,7 +1317,7 @@ function familySection() {
   if (!joined()) {
     return `<section class="section">
         <h2>Familjen</h2>
-        <p class="lead small">Med en inbjudningslänk eller inbjudningskod kan du dela recept med familjen. Be den som sköter appen om en.</p>
+        <p class="lead small">Skriv din inbjudningskod för att fota recept och dela dem med familjen. Be den som sköter appen om koden.</p>
         <button class="btn" data-act="enter-code">${ui('users')}Jag har en inbjudningskod</button>
       </section>`;
   }
@@ -1415,20 +1392,6 @@ async function moveCategory(from, to) {
   saveSettings();
   await loadRecipes();
   toast('Klart');
-}
-
-async function testKey() {
-  const status = $('#key-status');
-  const input = $('#f-key');
-  if (input && input.value.trim() !== settings.apiKey) { settings.apiKey = input.value.trim(); saveSettings(); }
-  status.textContent = 'Testar …';
-  try {
-    const model = await findWorkingModel();
-    if (model) { settings.model = model; saveSettings(); }
-    status.innerHTML = '<span class="status-ok">Nyckeln fungerar!</span>';
-  } catch (e) {
-    status.innerHTML = `<span class="status-bad">${esc(e.title || 'Fel')}</span> ${esc(e.text || e.message || '')}`;
-  }
 }
 
 /* ================= Säkerhetskopia ================= */
@@ -1512,13 +1475,8 @@ const actions = {
     try { photoViewer(await ensurePhotos(r)); } catch (e) { infoDialog(e.title || 'Fotot gick inte att hämta', e.text || 'Försök igen när telefonen har internet.'); }
   },
   join: joinFamily,
-  'enter-code': async () => {
-    const code = await promptDialog({ title: 'Inbjudningskod', label: 'Skriv koden du har fått', ok: 'Fortsätt' });
-    if (!code) return;
-    settings.pendingInvite = code.trim();
-    saveSettings();
-    go('#/ga-med');
-  },
+  'enter-code': () => go('#/ga-med'),
+  'skip-join': () => { delete settings.pendingInvite; settings.joinSkipped = true; saveSettings(); go('#/', true); },
   invite: shareInvite,
   'show-draft-photos': () => draft && photoViewer(draft.photos),
   'add-page': () => { pendingPhotoMode = 'page'; $('#camera-input').click(); },
@@ -1543,14 +1501,6 @@ const actions = {
   'leave-editor': (el) => leaveEditor(el.dataset.back),
   'text-size': (el) => { settings.textSize = el.dataset.v; saveSettings(); applyTextSize(); renderSettings(); },
   'cat-menu': (el) => catMenu(el.dataset.cat),
-  'save-key': () => {
-    settings.apiKey = $('#f-key').value.trim();
-    settings.model = '';
-    saveSettings();
-    toast(settings.apiKey ? 'Nyckeln är sparad' : 'Nyckeln är borttagen');
-    renderSettings();
-  },
-  'test-key': testKey,
   'reset-used': () => {
     const id = app().dataset.recipe;
     setUsed(id, []);
@@ -1595,7 +1545,7 @@ $('#backup-input').addEventListener('change', async (e) => {
 });
 
 window.addEventListener('hashchange', () => {
-  if (takeKeyFromLink()) { route(); toast('Nyckeln är sparad – nu kan du fota recept!', 4500); return; }
+  dropOldKey();
   takeInviteFromLink();
   route();
 });
@@ -1607,20 +1557,16 @@ document.addEventListener('visibilitychange', () => {
 window.addEventListener('online', () => sync());
 
 /* ================= Start ================= */
-function takeKeyFromLink() {
-  // Inställningslänk: https://…/#nyckel=XXXX – nyckeln stannar i telefonen och skickas aldrig till webbservern.
-  const m = location.hash.match(/^#nyckel=(.+)$/);
-  if (!m) return false;
-  settings.apiKey = decodeURIComponent(m[1]).trim();
-  settings.model = '';
-  saveSettings();
-  history.replaceState(null, '', location.pathname + location.search + '#/');
-  return true;
+/* Äldre versioner hade en egen nyckel till Gemini i telefonen. Nu ligger nyckeln på servern.
+   Ta bort den gamla nyckeln, och låt inte en gammal inställningslänk (#nyckel=…) ligga kvar i adressen. */
+function dropOldKey() {
+  if ('apiKey' in settings) { delete settings.apiKey; settings.model = ''; saveSettings(); }
+  if (/^#nyckel=/.test(location.hash)) history.replaceState(null, '', location.pathname + location.search + '#/');
 }
 
 async function start() {
   applyTextSize();
-  const gotKey = takeKeyFromLink();
+  dropOldKey();
   takeInviteFromLink();
   try {
     await loadRecipes();
@@ -1629,8 +1575,9 @@ async function start() {
     return;
   }
   if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
+  // Första gången: börja med inbjudningskoden, så att allt fungerar direkt.
+  if (!joined() && !settings.joinSkipped && ['', '#/', '#'].includes(location.hash)) history.replaceState(null, '', location.pathname + location.search + '#/ga-med');
   route();
-  if (gotKey) toast('Nyckeln är sparad – nu kan du fota recept!', 4500);
   if ('serviceWorker' in navigator && location.protocol === 'https:') {
     navigator.serviceWorker.register('sw.js').catch(() => {});
   }

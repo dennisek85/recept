@@ -124,6 +124,10 @@ async function withAccess(fn) {
 
 const emptyDoc = () => ({ version: 1, recipes: {}, catIcons: {}, members: {} });
 
+/* När dokumentet skickas komprimerat svarar Blob med en "svag" ETag (W/"…"). Den godtas inte av ifMatch,
+   och då misslyckas varje sparning. Ta bort W/ så att samma värde fungerar för både läsning och skrivning. */
+const strongEtag = (e) => String(e || '').replace(/^W\//, '');
+
 /* Läser familjedokumentet. Med knownEtag: { unchanged: true } om inget har ändrats. */
 export async function readDoc(knownEtag) {
   if (localDir()) {
@@ -138,7 +142,7 @@ export async function readDoc(knownEtag) {
   const r = await withAccess((access) => get(DOC, { access, useCache: false, ...(knownEtag ? { ifNoneMatch: knownEtag } : {}) }));
   if (!r) return { doc: emptyDoc(), etag: '' };
   if (r.statusCode === 304) return { unchanged: true, etag: knownEtag };
-  return { doc: await new Response(r.stream).json(), etag: r.blob.etag };
+  return { doc: await new Response(r.stream).json(), etag: strongEtag(r.blob.etag) };
 }
 
 /* Ändrar dokumentet säkert även om två personer sparar samtidigt (försöker igen vid krock). */
@@ -162,7 +166,7 @@ export async function updateDoc(change) {
         access, contentType: 'application/json', addRandomSuffix: false, cacheControlMaxAge: 60,
         allowOverwrite: !!etag, ...(etag ? { ifMatch: etag } : {}),
       }));
-      return { result, doc, etag: out.etag };
+      return { result, doc, etag: strongEtag(out.etag) };
     } catch (e) {
       const conflict = e.conflict || /precondition|already exists/i.test(String(e && e.message)) || (e && e.name === 'BlobPreconditionFailedError');
       if (!conflict) throw e;

@@ -2,7 +2,7 @@
    Recepten delas med familjen via en liten server. Man kommer igång med en inbjudningskod. */
 'use strict';
 
-const APP_VERSION = '2.1.0';
+const APP_VERSION = '2.2.0';
 /* Familjens server på Vercel. Appen på GitHub Pages använder den här adressen,
    appen på Vercel använder sin egen. Ändra om Vercel-projektet får en annan adress. */
 const HOSTED_SERVER = 'https://receptbibeln.vercel.app';
@@ -503,7 +503,7 @@ function renderJoin() {
       <div class="empty-state" style="padding-top:12px">
         <div class="cat-badge">${ui('users', 46)}</div>
         <h1>Välkommen till familjens Receptbibel!</h1>
-        <p class="lead">${fromLink ? 'Skriv ditt namn så att de andra ser vem som har lagt in vilket recept.' : 'Skriv koden du har fått och ditt namn. Det behöver du bara göra en gång.'}</p>
+        <p class="lead">${fromLink ? 'Skriv ditt namn så att de andra ser vem som har lagt in vilket recept.' : 'Appen är för familjen. Skriv koden du har fått och ditt namn. Det behöver du bara göra en gång.'}</p>
       </div>
       <div class="stack">
         <label class="lbl" for="f-code">Inbjudningskod</label>
@@ -515,7 +515,6 @@ function renderJoin() {
       </div>
       ${mine ? `<p class="lead small">Dina ${mine} recept i telefonen finns kvar och delas med familjen.</p>` : ''}
       <button class="btn btn-primary" data-act="join">${ui('check', 30)}Gå med</button>
-      <button class="link-btn" data-act="skip-join" style="align-self:center">Inte nu</button>
     </div>`;
   const code = $('#f-code');
   const name = $('#f-name');
@@ -539,7 +538,6 @@ async function joinFamily() {
     settings.member = { token: data.token, id: data.member.id, name: data.member.name };
     settings.inviteCode = code;
     delete settings.pendingInvite;
-    delete settings.joinSkipped;
     saveSettings();
     await applyFamily(data.family);
     const mine = recipes.filter((r) => !r.ownerId).length;
@@ -705,6 +703,8 @@ function route() {
   const h = decodeURIComponent(location.hash.replace(/^#/, '')) || '/';
   const parts = h.split('/').filter(Boolean);
   window.scrollTo(0, 0);
+  // Appen är bara för familjen: utan inbjudningskod kommer man inte längre än hit.
+  if (!joined()) return renderJoin();
   if (parts[0] === 'kategori' && parts[1]) return renderCategory(parts.slice(1).join('/'));
   if (parts[0] === 'recept' && parts[1]) return renderRecipe(parts[1]);
   if (parts[0] === 'andra' && parts[1]) return startEdit(parts[1]);
@@ -730,7 +730,6 @@ function renderHome() {
         <h1 class="app-title">Receptbibeln</h1>
         <a class="icon-btn" href="#/installningar" aria-label="Inställningar">${ui('settings', 28)}</a>
       </div>
-      ${!joined() ? `<div class="banner"><strong>Skriv din inbjudningskod</strong>Då kan du fota recept och dela dem med familjen. Det gör du bara en gång.<button class="btn btn-dark" data-act="enter-code">${ui('users')}Jag har en inbjudningskod</button></div>` : ''}
       ${needsBackupReminder() ? `<div class="banner"><strong>Dags för en säkerhetskopia?</strong>Spara en kopia av dina recept så att de inte försvinner om telefonen går sönder.<button class="btn" data-act="backup">${ui('download')}Spara säkerhetskopia</button><button class="link-btn" data-act="snooze-backup">Påminn mig senare</button></div>` : ''}
       <div id="home-main"></div>
       <div class="bottombar">
@@ -976,12 +975,10 @@ async function readPhotos(photos, { keepDraft = false } = {}) {
     const err = e instanceof AppError ? e : new AppError('Något gick fel', String(e.message || e), 'other');
     const buttons = [];
     if (['offline', 'server', 'empty', 'parse', 'norecipe', 'other', 'nomodel'].includes(err.kind)) buttons.push({ label: 'Försök igen', value: 'retry', cls: 'btn-dark' });
-    if (err.kind === 'notjoined') buttons.push({ label: 'Skriv inbjudningskod', value: 'join', cls: 'btn-dark' });
     buttons.push({ label: 'Skriv in receptet själv', value: 'manual' });
     buttons.push({ label: 'Avbryt', value: null });
     const v = await infoDialog(err.title, err.text, buttons);
     if (v === 'retry') return readPhotos(photos, { keepDraft });
-    if (v === 'join') return go('#/ga-med');
     if (v === 'manual') {
       if (keepDraft && draft) { draft.photos = photos; renderPhotoArea(); return; }
       draft = { ...emptyDraft({ photos }), mode: 'ny', dirty: true };
@@ -1314,13 +1311,7 @@ function renderSettings() {
 }
 
 function familySection() {
-  if (!joined()) {
-    return `<section class="section">
-        <h2>Familjen</h2>
-        <p class="lead small">Skriv din inbjudningskod för att fota recept och dela dem med familjen. Be den som sköter appen om koden.</p>
-        <button class="btn" data-act="enter-code">${ui('users')}Jag har en inbjudningskod</button>
-      </section>`;
-  }
+  if (!joined()) return '';
   const waiting = recipes.filter(needsPush).length + (settings.pendingDeletes || []).length;
   const counts = new Map();
   for (const r of recipes) counts.set(r.ownerId, (counts.get(r.ownerId) || 0) + 1);
@@ -1475,8 +1466,6 @@ const actions = {
     try { photoViewer(await ensurePhotos(r)); } catch (e) { infoDialog(e.title || 'Fotot gick inte att hämta', e.text || 'Försök igen när telefonen har internet.'); }
   },
   join: joinFamily,
-  'enter-code': () => go('#/ga-med'),
-  'skip-join': () => { delete settings.pendingInvite; settings.joinSkipped = true; saveSettings(); go('#/', true); },
   invite: shareInvite,
   'show-draft-photos': () => draft && photoViewer(draft.photos),
   'add-page': () => { pendingPhotoMode = 'page'; $('#camera-input').click(); },
@@ -1575,8 +1564,6 @@ async function start() {
     return;
   }
   if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
-  // Första gången: börja med inbjudningskoden, så att allt fungerar direkt.
-  if (!joined() && !settings.joinSkipped && ['', '#/', '#'].includes(location.hash)) history.replaceState(null, '', location.pathname + location.search + '#/ga-med');
   route();
   if ('serviceWorker' in navigator && location.protocol === 'https:') {
     navigator.serviceWorker.register('sw.js').catch(() => {});

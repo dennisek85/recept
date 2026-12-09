@@ -11,7 +11,7 @@ En enkel receptapp för mobilen. Fota ett handskrivet recept, så läser Gemini 
 - **Familjen delar recept:** den som är med i familjen ser allas recept ("från Birgitta"). Bara den som har lagt in ett recept kan ändra eller ta bort det. Kategorier kan alla byta namn på.
 - **Sparas på servern och i telefonen:** servern (Vercel Blob) är den riktiga kopian, telefonen har en kopia för fart och för att fungera utan nät. Ändringar utan nät skickas av sig själva senare.
 - **Ingen nyckel i telefonerna:** fotot skickas via servern till Gemini, med serverns nyckel.
-- **Kom igång med en kod:** första gången skriver man familjens inbjudningskod och sitt namn. Sedan fungerar allt. Utan kod kan man skriva in recept för hand, men inte läsa recept från foton.
+- **Bara för familjen:** första gången frågar appen efter familjens inbjudningskod och ens namn. Utan koden kommer man inte in i appen. Det behöver bara göras en gång per telefon.
 - **Bocka av ingredienser:** i ett recept kan man svepa eller trycka på en ingrediens när den är använd. Den stryks över (tas inte bort) och appen minns det i 12 timmar. "Visa alla igen" återställer listan.
 - **Skärmen hålls tänd** när ett recept är öppet (iOS 18.4 och senare, Chrome på Android).
 - **Säkerhetskopia:** under Inställningar kan man spara en fil med alla recept och foton, till exempel i Filer eller iCloud Drive, och läsa in den igen.
@@ -32,7 +32,7 @@ Får projektet en annan adress än `receptbibeln.vercel.app`: ändra `HOSTED_SER
 ### Bjuda in
 
 - **Länk:** `https://receptbibeln.vercel.app/#bjud=INBJUDNINGSKODEN`. Öppna i Safari, skriv namnet, tryck *Gå med*, och lägg sedan till på hemskärmen. Den som är med kan själv bjuda in fler under *Inställningar → Bjud in någon*.
-- **Kod:** appen frågar efter inbjudningskoden första gången den öppnas. Har man tryckt *Inte nu* finns knappen *Jag har en inbjudningskod* på startsidan och under *Inställningar*. Om appen redan ligger på hemskärmen (t.ex. med recept i) öppnar en länk Safari i stället för appen, så skriv då koden i appen. Recept som redan finns i telefonen skickas till familjen.
+- **Kod:** appen frågar efter inbjudningskoden första gången den öppnas, och släpper inte in någon utan den. Om appen redan ligger på hemskärmen (t.ex. med recept i) öppnar en länk Safari i stället för appen, så skriv då koden i appen. Recept som redan finns i telefonen finns kvar och skickas till familjen när man har gått med.
 - Går man med igen med samma namn (t.ex. på en ny telefon) blir man samma person och kan ändra sina recept.
 - Alla med koden kan gå med. Byt `INVITE_CODE` om den har kommit fel; de som redan är med påverkas inte.
 

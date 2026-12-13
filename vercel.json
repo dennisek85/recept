@@ -5,7 +5,7 @@
   ],
   "functions": {
     "api/gemini.js": {
-      "maxDuration": 60
+      "maxDuration": 120
     },
     "api/link.js": {
       "maxDuration": 30

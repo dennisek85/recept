@@ -22,7 +22,7 @@ export default handler(['GET', 'POST'], async (req, res) => {
   const upstream = await fetch(target, {
     ...init,
     headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
-    signal: AbortSignal.timeout(58000),
+    signal: AbortSignal.timeout(115000),
   }).catch((e) => { throw new HttpError(504, 'gemini-timeout', String(e && e.message)); });
   const text = await upstream.text();
   // Felmeddelanden från Google kan nämna nyckeln; skicka bara vidare status och meddelande.

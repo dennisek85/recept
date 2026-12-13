@@ -2,7 +2,7 @@
    Recepten delas med familjen via en liten server. Man kommer igång med en inbjudningskod. */
 'use strict';
 
-const APP_VERSION = '2.4.0';
+const APP_VERSION = '2.4.1';
 /* Familjens server på Vercel. Appen på GitHub Pages använder den här adressen,
    appen på Vercel använder sin egen. Ändra om Vercel-projektet får en annan adress. */
 const HOSTED_SERVER = 'https://receptbibeln.vercel.app';
@@ -173,9 +173,9 @@ async function findWorkingModel(signal) {
 
 /* Försök först med den vanliga modellen. Svarar den inte inom FIRST_TRY_SECONDS, är överbelastad
    eller har slut på dagens kvot, prova den snabbare reservmodellen. */
-async function callWithFallback(body, userSignal) {
+async function callWithFallback(body, userSignal, firstSeconds = FIRST_TRY_SECONDS) {
   const first = settings.model || DEFAULT_MODEL;
-  const attempts = [[first, FIRST_TRY_SECONDS], [FALLBACK_MODEL, 90]];
+  const attempts = [[first, firstSeconds], [FALLBACK_MODEL, 115]];
   let lastErr;
   for (let i = 0; i < attempts.length; i++) {
     let [model, seconds] = attempts[i];
@@ -198,7 +198,7 @@ async function callWithFallback(body, userSignal) {
       }
     } catch (e) {
       if (userSignal && userSignal.aborted) throw e;
-      lastErr = timedOut ? new AppError('Gemini svarar inte just nu', 'Det tog för lång tid. Försök igen om en stund.', 'server') : e;
+      lastErr = timedOut ? new AppError('Gemini svarar inte just nu', `Det tog för lång tid. Försök igen om en stund. (Väntade ${seconds} s på ${model})`, 'server') : e;
       const retryable = timedOut || ['server', 'quota', 'nomodel'].includes(e.kind);
       if (!retryable) throw lastErr;
     } finally {
@@ -244,12 +244,17 @@ const RECIPE_SCHEMA = {
 };
 
 /* Servern tar emot högst 4,5 MB. Är fotona tillsammans för stora skickas mindre kopior (de sparade fotona ändras inte). */
+const SEND_BUDGET = 2.4 * 1024 * 1024; // blir ca 3,2 MB som text, med god marginal till serverns 4,5 MB
 async function fitForSending(photos) {
-  const total = photos.reduce((n, p) => n + p.size, 0);
-  if (total <= 3 * 1024 * 1024) return photos;
-  const max = photos.length > 4 ? 1100 : 1300;
-  const out = [];
-  for (const p of photos) out.push(p.size > 350 * 1024 ? await shrinkImage(p, max, 0.75) : p);
+  const size = (list) => list.reduce((n, p) => n + p.size, 0);
+  let out = photos;
+  for (const [max, q] of [[1400, 0.8], [1150, 0.72], [900, 0.65]]) {
+    if (size(out) <= SEND_BUDGET) break;
+    const per = SEND_BUDGET / out.length;
+    const next = [];
+    for (const p of out) next.push(p.size > per ? await shrinkImage(p, max, q) : p);
+    out = next;
+  }
   return out;
 }
 
@@ -285,7 +290,10 @@ async function askGemini(parts, signal, msg) {
     contents: [{ role: 'user', parts }],
     generationConfig: { temperature: 0.1, responseMimeType: 'application/json', responseSchema: RECIPE_SCHEMA },
   };
-  const { data, model } = await callWithFallback(body, signal);
+  // Flera sidor tar längre tid att läsa: ge den vanliga modellen mer tid innan reservmodellen tar över.
+  const pages = parts.filter((p) => p.inlineData).length;
+  const firstSeconds = Math.min(FIRST_TRY_SECONDS + 12 * Math.max(0, pages - 1), 70);
+  const { data, model } = await callWithFallback(body, signal, firstSeconds);
   if (settings.model !== model && model !== FALLBACK_MODEL) { settings.model = model; saveSettings(); }
 
   const cand = data.candidates && data.candidates[0];
@@ -363,10 +371,11 @@ async function geminiViaServer(path, body, signal) {
   if (code === 'no-gemini-key' || (res.status === 400 && /api key/i.test(msg)) || res.status === 401 || res.status === 403) {
     throw new AppError('Servern kan inte läsa recept just nu', 'Nyckeln till Gemini saknas eller fungerar inte på servern. Säg till den som sköter appen.', 'serverkey');
   }
+  if (res.status === 413) throw new AppError('Fotona är för stora', 'Försök med färre sidor åt gången. (Felkod 413)', 'toobig');
   if (res.status === 429) throw new AppError('Dagens gratiskvot är slut', 'Det går inte att läsa fler recept just nu. Försök igen imorgon – eller skriv in receptet själv.', 'quota');
   if (res.status === 404) throw new AppError('Modellen finns inte', msg, 'nomodel');
-  if (res.status >= 500) throw new AppError('Gemini svarar inte just nu', 'Försök igen om en liten stund.', 'server');
-  throw new AppError('Något gick fel', msg || `Felkod ${res.status}`, 'other');
+  if (res.status >= 500) throw new AppError('Gemini svarar inte just nu', `Försök igen om en liten stund. (Felkod ${res.status}${code ? ` ${code}` : ''})`, 'server');
+  throw new AppError('Något gick fel', `${msg || 'Okänt fel'} (Felkod ${res.status}${code ? ` ${code}` : ''})`, 'other');
 }
 
 async function uploadPhoto(blob) {

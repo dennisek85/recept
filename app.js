@@ -2,7 +2,7 @@
    Recepten delas med familjen via en liten server. Man kommer igång med en inbjudningskod. */
 'use strict';
 
-const APP_VERSION = '2.4.1';
+const APP_VERSION = '2.5.0';
 /* Familjens server på Vercel. Appen på GitHub Pages använder den här adressen,
    appen på Vercel använder sin egen. Ändra om Vercel-projektet får en annan adress. */
 const HOSTED_SERVER = 'https://receptbibeln.vercel.app';
@@ -276,6 +276,24 @@ function linkPrompt(page) {
 
 Sidans innehåll:
 ${page.text}`;
+}
+
+function textPrompt(text) {
+  return `${recipePrompt().replace(/^Du skriver av recept från foton\.[^\n]*/, 'Du får text som någon har skrivit eller klistrat in, till exempel från en webbsida, ett mejl eller med egna ord. Gör ett ordnat recept av den, på svenska.')}
+- Texten kan vara rörig eller sakna rubriker. Sortera ut ingredienser och steg. Står bara ingredienser och en kort beskrivning: dela upp beskrivningen i steg utan att lägga till något.
+- Är texten på ett annat språk: översätt till svenska. Räkna om amerikanska mått till svenska och skriv originalet inom parentes, t.ex. "2 ½ dl mjölk (1 cup)", "175 °C (350 °F)".
+- Ta inte med reklam, kommentarer, andra recept eller text om webbsidor.
+- isRecipe: false om texten inte innehåller något recept.
+
+Texten:
+${text}`;
+}
+
+async function readRecipeFromText(text, signal) {
+  return askGemini([{ text: textPrompt(text) }], signal, {
+    empty: 'Försök igen om en stund.',
+    norecipe: ['Hittade inget recept i texten', 'Kontrollera att hela receptet kom med.'],
+  });
 }
 
 async function readRecipeFromLink(page, signal) {
@@ -699,9 +717,9 @@ function photoViewer(photos) {
   el.addEventListener('click', (e) => { if (e.target.closest('[data-close]')) closeOverlay(el); });
 }
 
-function busyScreen(photo, onCancel, pages = 1) {
+function busyScreen(photo, onCancel, pages = 1, icon = 'link') {
   const el = overlay(`
-    ${photo ? `<img src="${blobUrl(photo)}" alt="">` : `<div class="cat-badge busy-link">${ui('link', 46)}</div>`}
+    ${photo ? `<img src="${blobUrl(photo)}" alt="">` : `<div class="cat-badge busy-link">${ui(icon, 46)}</div>`}
     ${pages > 1 ? `<p class="lead" style="margin:0">${pages} sidor</p>` : ''}
     <div class="spinner" aria-hidden="true"></div>
     <h1 style="text-align:center">Läser receptet …</h1>
@@ -783,11 +801,9 @@ function renderHome() {
           <input id="search" type="search" placeholder="Sök recept eller ingrediens" value="${esc(homeQuery)}" autocomplete="off" enterkeyhint="search">
           <button class="clear" data-act="clear-search" aria-label="Töm sökningen" ${homeQuery ? '' : 'hidden'}>${ui('x', 24)}</button>
         </div>
-        <button class="btn btn-primary" data-act="camera">${ui('camera', 34)}Fota recept</button>
-        <div class="small-links">
-          <a class="link-btn" href="#/ny">Skriv in ett recept själv</a>
-          <button class="link-btn" data-act="album">Välj bilder från album</button>
-          <button class="link-btn" data-act="link">Lägg in från en länk</button>
+        <div class="add-row">
+          <button class="btn btn-primary" data-act="camera">${ui('camera', 34)}Fota recept</button>
+          <button class="btn more-ways" data-act="more-ways" aria-label="Fler sätt att lägga in ett recept">${ui('plus', 30)}<span>Mer</span></button>
         </div>
       </div>
     </div>`;
@@ -1042,7 +1058,7 @@ async function readPhotos(photos, { keepDraft = false } = {}) {
     const result = await readRecipeFromPhotos(photos, readController.signal);
     closeOverlay(busy);
     const base = keepDraft && draft ? draft : {};
-    draft = { ...base, ...result, photos, fromPhoto: true, fromLink: false, source: base.source || '', mode: 'granska', dirty: true };
+    draft = { ...base, ...result, photos, fromPhoto: true, fromLink: false, fromText: false, source: base.source || '', mode: 'granska', dirty: true };
     if (location.hash === '#/granska') renderEditor('granska'); else go('#/granska');
   } catch (e) {
     closeOverlay(busy);
@@ -1117,10 +1133,12 @@ async function readLink(url) {
     if (err.title === 'Något gick fel') err.title = 'Sidan gick inte att läsa';
     const v = await infoDialog(err.title, err.text, [
       ...(['offline', 'server', 'empty', 'parse', 'nomodel'].includes(err.kind) ? [{ label: 'Försök igen', value: 'retry', cls: 'btn-dark' }] : []),
+      { label: 'Klistra in receptets text', value: 'text' },
       { label: 'Skriv in receptet själv', value: 'manual' },
       { label: 'Avbryt', value: null },
     ]);
     if (v === 'retry') return readLink(url);
+    if (v === 'text') { const t = await textDialog(); if (t) readText(t); return; }
     if (v === 'manual') {
       draft = { ...emptyDraft({ source: url }), mode: 'ny', dirty: true };
       if (location.hash === '#/ny') renderEditor('ny'); else go('#/ny');
@@ -1130,9 +1148,82 @@ async function readLink(url) {
   }
 }
 
+/* ================= Recept från text ================= */
+const MAX_TEXT = 40000;
+
+function textDialog(start = '') {
+  return new Promise((resolve) => {
+    const canPaste = !!(navigator.clipboard && navigator.clipboard.readText);
+    const el = overlay(`
+      <form class="dialog" novalidate role="dialog" aria-modal="true" aria-labelledby="dlg-t">
+        <div class="round" aria-hidden="true">${ui('clipboard-paste', 32)}</div>
+        <h2 id="dlg-t">Recept från text</h2>
+        <p>Klistra in texten från en webbsida eller ett mejl, eller skriv receptet med egna ord. Appen sorterar ut ingredienser och steg.</p>
+        <label class="lbl sr-only" for="dlg-in">Receptets text</label>
+        <textarea id="dlg-in" class="field text-in" rows="7" placeholder="Till exempel: Mormors bullar. 5 dl mjöl, 50 g jäst …"></textarea>
+        ${canPaste ? `<button class="btn" type="button" data-paste>${ui('clipboard-paste')}Klistra in</button>` : ''}
+        <button class="btn btn-primary" type="submit">${ui('check')}Läs receptet</button>
+        <button class="btn" type="button" data-cancel>Avbryt</button>
+      </form>`, 'scrim center');
+    const input = $('#dlg-in', el);
+    input.value = start;
+    input.addEventListener('input', () => input.classList.remove('need'));
+    const done = (v) => { closeOverlay(el); resolve(v); };
+    $('form', el).addEventListener('submit', (e) => {
+      e.preventDefault();
+      const t = input.value.trim();
+      if (t.length < 10) { input.classList.add('need'); input.focus(); toast('Skriv eller klistra in receptet först'); return; }
+      done(t.slice(0, MAX_TEXT));
+    });
+    const paste = $('[data-paste]', el);
+    if (paste) paste.addEventListener('click', async () => {
+      try { input.value = (await navigator.clipboard.readText()).trim(); input.classList.remove('need'); } catch (e) { input.focus(); toast('Håll fingret i rutan och välj Klistra in'); }
+    });
+    $('[data-cancel]', el).addEventListener('click', () => done(null));
+    setTimeout(() => input.focus(), 50);
+  });
+}
+
+async function readText(text) {
+  readController = new AbortController();
+  const signal = readController.signal;
+  const busy = busyScreen(null, () => readController && readController.abort(), 1, 'clipboard-paste');
+  try {
+    const result = await readRecipeFromText(text, signal);
+    closeOverlay(busy);
+    draft = { ...emptyDraft(), ...result, photos: [], fromText: true, mode: 'granska', dirty: true };
+    if (location.hash === '#/granska') renderEditor('granska'); else go('#/granska');
+  } catch (e) {
+    closeOverlay(busy);
+    if (e.name === 'AbortError') return;
+    const err = e instanceof AppError ? e : new AppError('Något gick fel', String(e.message || e), 'other');
+    if (err.title === 'Något gick fel') err.title = 'Texten gick inte att läsa';
+    const v = await infoDialog(err.title, err.text, [
+      ...(['offline', 'server', 'empty', 'parse', 'nomodel'].includes(err.kind) ? [{ label: 'Försök igen', value: 'retry', cls: 'btn-dark' }] : []),
+      { label: 'Ändra texten', value: 'edit' },
+      { label: 'Avbryt', value: null },
+    ]);
+    if (v === 'retry') return readText(text);
+    if (v === 'edit') { const t = await textDialog(text); if (t) readText(t); }
+  } finally {
+    readController = null;
+  }
+}
+
+async function moreWays() {
+  const v = await sheet('Lägg in ett recept', [
+    { label: 'Välj bilder från album', icon: 'images', value: 'album' },
+    { label: 'Från en länk', icon: 'link', value: 'link' },
+    { label: 'Klistra in eller skriv text', icon: 'clipboard-paste', value: 'text' },
+    { label: 'Fyll i receptet själv', icon: 'pencil', value: 'manual' },
+  ]);
+  if (v === 'album' || v === 'link' || v === 'text') return actions[v]();
+  if (v === 'manual') go('#/ny');
+}
+
 /* ================= Redigera (granska / nytt / ändra) ================= */
 function emptyDraft(extra = {}) {
-  return { title: '', category: '', categoryIcon: '', servings: '', ingredients: [], steps: [], notes: '', photos: [], source: '', fromPhoto: false, fromLink: false, dirty: false, ...extra };
+  return { title: '', category: '', categoryIcon: '', servings: '', ingredients: [], steps: [], notes: '', photos: [], source: '', fromPhoto: false, fromLink: false, fromText: false, dirty: false, ...extra };
 }
 
 async function startEdit(id) {
@@ -1146,12 +1237,12 @@ async function startEdit(id) {
 }
 
 function renderEditor(mode) {
-  if (mode === 'granska' && (!draft || !(draft.fromPhoto || draft.fromLink))) return go('#/', true);
-  if (mode === 'ny' && (!draft || draft.id || draft.fromPhoto || draft.fromLink || draft.mode !== 'ny')) draft = { ...emptyDraft(), mode: 'ny' };
+  if (mode === 'granska' && (!draft || !(draft.fromPhoto || draft.fromLink || draft.fromText))) return go('#/', true);
+  if (mode === 'ny' && (!draft || draft.id || draft.fromPhoto || draft.fromLink || draft.fromText || draft.mode !== 'ny')) draft = { ...emptyDraft(), mode: 'ny' };
   draft.mode = mode;
   const d = draft;
   const heading = mode === 'granska' ? 'Stämmer det?' : mode === 'ny' ? 'Nytt recept' : 'Ändra receptet';
-  const lead = mode === 'granska' && d.fromLink ? 'Kolla att allt kom med. Tryck i texten om något behöver ändras.'
+  const lead = mode === 'granska' && (d.fromLink || d.fromText) ? 'Kolla att allt kom med. Tryck i texten om något behöver ändras.'
     : mode === 'granska' ? 'Jämför med lappen. Tryck i texten om något behöver ändras.'
     : mode === 'ny' ? 'Skriv in receptet själv. Du behöver inte fylla i allt.' : 'Tryck i texten för att ändra.';
   const back = mode === 'andra' ? `#/recept/${encodeURIComponent(d.id)}` : '#/';
@@ -1597,6 +1688,8 @@ const actions = {
   camera: () => { draft = null; collecting = []; $('#camera-input').click(); },
   album: () => { draft = null; collecting = []; $('#album-input').click(); },
   link: async () => { const url = await linkDialog(); if (url) { draft = null; readLink(url); } },
+  text: async () => { const t = await textDialog(); if (t) { draft = null; readText(t); } },
+  'more-ways': moreWays,
   'clear-search': () => { homeQuery = ''; const i = $('#search'); i.value = ''; i.dispatchEvent(new Event('input')); i.focus(); },
   'recipe-menu': recipeMenu,
   'show-photos': async () => {

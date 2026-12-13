@@ -2,7 +2,7 @@
    Recepten delas med familjen via en liten server. Man kommer igång med en inbjudningskod. */
 'use strict';
 
-const APP_VERSION = '2.5.0';
+const APP_VERSION = '2.5.1';
 /* Familjens server på Vercel. Appen på GitHub Pages använder den här adressen,
    appen på Vercel använder sin egen. Ändra om Vercel-projektet får en annan adress. */
 const HOSTED_SERVER = 'https://receptbibeln.vercel.app';
@@ -173,7 +173,33 @@ async function findWorkingModel(signal) {
 
 /* Försök först med den vanliga modellen. Svarar den inte inom FIRST_TRY_SECONDS, är överbelastad
    eller har slut på dagens kvot, prova den snabbare reservmodellen. */
+/* Är båda modellerna överbelastade (503 från Google) väntar appen en stund och försöker igen. */
+const BUSY_WAITS = [3, 8, 15]; // sekunder mellan omgångarna
+
+function waitFor(seconds, signal) {
+  return new Promise((resolve, reject) => {
+    const t = setTimeout(resolve, seconds * 1000);
+    if (signal) signal.addEventListener('abort', () => { clearTimeout(t); reject(new DOMException('Avbrutet', 'AbortError')); }, { once: true });
+  });
+}
+
 async function callWithFallback(body, userSignal, firstSeconds = FIRST_TRY_SECONDS) {
+  const started = Date.now();
+  for (let round = 0; ; round++) {
+    try {
+      return await callOnce(body, userSignal, firstSeconds);
+    } catch (e) {
+      // Bara snabba "upptaget"-svar försöks igen, inte när det redan har tagit lång tid.
+      const busy = e.kind === 'server' && e.busy;
+      if (!busy || round >= BUSY_WAITS.length || Date.now() - started > 90000) throw e;
+      const p = $('#busy-text');
+      if (p) p.innerHTML = 'Gemini har mycket att göra just nu.<br>Appen försöker igen strax …';
+      await waitFor(BUSY_WAITS[round], userSignal);
+    }
+  }
+}
+
+async function callOnce(body, userSignal, firstSeconds) {
   const first = settings.model || DEFAULT_MODEL;
   const attempts = [[first, firstSeconds], [FALLBACK_MODEL, 115]];
   let lastErr;
@@ -392,7 +418,14 @@ async function geminiViaServer(path, body, signal) {
   if (res.status === 413) throw new AppError('Fotona är för stora', 'Försök med färre sidor åt gången. (Felkod 413)', 'toobig');
   if (res.status === 429) throw new AppError('Dagens gratiskvot är slut', 'Det går inte att läsa fler recept just nu. Försök igen imorgon – eller skriv in receptet själv.', 'quota');
   if (res.status === 404) throw new AppError('Modellen finns inte', msg, 'nomodel');
-  if (res.status >= 500) throw new AppError('Gemini svarar inte just nu', `Försök igen om en liten stund. (Felkod ${res.status}${code ? ` ${code}` : ''})`, 'server');
+  if (res.status >= 500) {
+    const busy = code === 'gemini' && (res.status === 503 || res.status === 500);
+    const err = new AppError(busy ? 'Gemini är överbelastat' : 'Gemini svarar inte just nu',
+      busy ? `Googles Gemini har för mycket att göra just nu. Vänta en minut och försök igen. (Felkod ${res.status})`
+        : `Försök igen om en liten stund. (Felkod ${res.status}${code ? ` ${code}` : ''})`, 'server');
+    err.busy = busy;
+    throw err;
+  }
   throw new AppError('Något gick fel', `${msg || 'Okänt fel'} (Felkod ${res.status}${code ? ` ${code}` : ''})`, 'other');
 }
 

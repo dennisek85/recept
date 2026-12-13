@@ -3,7 +3,7 @@
 
    Appens egna filer hämtas alltid från nätet först (med en kort tidsgräns), så att en uppdatering syns
    direkt när telefonen har nät. Utan nät, eller om nätet är för långsamt, används den sparade kopian. */
-const CACHE = 'receptbibeln-v10';
+const CACHE = 'receptbibeln-v11';
 const FILES = [
   './', './index.html', './style.css', './app.js', './icons.js', './manifest.webmanifest',
   './fonts/atkinson-hyperlegible-latin-400-normal.woff2', './fonts/atkinson-hyperlegible-latin-700-normal.woff2',

@@ -232,6 +232,7 @@ export function cleanRecipe(r) {
     steps: list(r.steps, 100, 3000),
     notes: str(r.notes, 5000),
     photoPaths: (Array.isArray(r.photoPaths) ? r.photoPaths : []).filter((p) => PHOTO_RE.test(p)).slice(0, 10),
+    source: /^https?:\/\/\S+$/i.test(String(r.source || '')) ? String(r.source).slice(0, 1000) : '',
     createdAt: Number(r.createdAt) || Date.now(),
   };
 }

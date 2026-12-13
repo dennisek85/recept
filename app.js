@@ -12,6 +12,7 @@ const FALLBACK_MODEL = 'gemini-flash-lite-latest'; // snabbare, används om den 
 const FIRST_TRY_SECONDS = 30;
 const DEFAULT_ICON = 'utensils';
 const UNCLEAR = '[oläsligt?]';
+const MAX_PAGES = 6; // högst så många foton i ett recept som läses på en gång
 const BACKUP_REMIND_DAYS = 30;
 
 /* ================= Hjälpfunktioner ================= */
@@ -111,7 +112,7 @@ async function loadImage(file) {
     img.src = url;
   });
 }
-async function shrinkImage(file, max = 1600) {
+async function shrinkImage(file, max = 1600, quality = 0.85) {
   const img = await loadImage(file);
   const w = img.width, h = img.height;
   const scale = Math.min(1, max / Math.max(w, h));
@@ -121,7 +122,7 @@ async function shrinkImage(file, max = 1600) {
   canvas.getContext('2d').drawImage(img, 0, 0, canvas.width, canvas.height);
   if (img.close) img.close();
   return new Promise((resolve, reject) =>
-    canvas.toBlob((b) => (b ? resolve(b) : reject(new Error('Bilden gick inte att spara.'))), 'image/jpeg', 0.85));
+    canvas.toBlob((b) => (b ? resolve(b) : reject(new Error('Bilden gick inte att spara.'))), 'image/jpeg', quality));
 }
 function blobToBase64(blob) {
   return new Promise((resolve, reject) => {
@@ -242,9 +243,44 @@ const RECIPE_SCHEMA = {
   required: ['isRecipe', 'title', 'category', 'categoryIcon', 'ingredients', 'steps'],
 };
 
+/* Servern tar emot högst 4,5 MB. Är fotona tillsammans för stora skickas mindre kopior (de sparade fotona ändras inte). */
+async function fitForSending(photos) {
+  const total = photos.reduce((n, p) => n + p.size, 0);
+  if (total <= 3 * 1024 * 1024) return photos;
+  const max = photos.length > 4 ? 1100 : 1300;
+  const out = [];
+  for (const p of photos) out.push(p.size > 350 * 1024 ? await shrinkImage(p, max, 0.75) : p);
+  return out;
+}
+
 async function readRecipeFromPhotos(photos, signal) {
   const parts = [{ text: recipePrompt() }];
-  for (const p of photos) parts.push({ inlineData: { mimeType: 'image/jpeg', data: await blobToBase64(p) } });
+  for (const p of await fitForSending(photos)) parts.push({ inlineData: { mimeType: 'image/jpeg', data: await blobToBase64(p) } });
+  return askGemini(parts, signal, {
+    empty: 'Försök igen, gärna med mer ljus och hela lappen i bild.',
+    norecipe: ['Hittade inget recept på bilden', 'Försök igen med mer ljus och hela lappen i bild.'],
+  });
+}
+
+function linkPrompt(page) {
+  return `${recipePrompt().replace(/^Du skriver av recept från foton\.[^\n]*/, `Du får innehållet från en webbsida (${page.url}) som ska ha ett recept. Plocka ut receptet och skriv det på svenska.`)}
+- Är sidan på ett annat språk: översätt till svenska. Räkna om amerikanska mått till svenska och skriv originalet inom parentes, t.ex. "2 ½ dl mjölk (1 cup)", "175 °C (350 °F)".
+- Ta inte med reklam, kommentarer, andra recept eller text om sajten.
+- notes: kort om varifrån receptet kommer (sajtens namn) och viktiga tips från sidan. Inga länkar.
+- isRecipe: false om sidan inte har något recept.
+
+Sidans innehåll:
+${page.text}`;
+}
+
+async function readRecipeFromLink(page, signal) {
+  return askGemini([{ text: linkPrompt(page) }], signal, {
+    empty: 'Försök igen om en stund.',
+    norecipe: ['Hittade inget recept på sidan', 'Kontrollera att länken går till själva receptet.'],
+  });
+}
+
+async function askGemini(parts, signal, msg) {
   const body = {
     contents: [{ role: 'user', parts }],
     generationConfig: { temperature: 0.1, responseMimeType: 'application/json', responseSchema: RECIPE_SCHEMA },
@@ -254,13 +290,13 @@ async function readRecipeFromPhotos(photos, signal) {
 
   const cand = data.candidates && data.candidates[0];
   const text = cand && cand.content && (cand.content.parts || []).map((p) => p.text || '').join('');
-  if (!text) throw new AppError('Receptet gick inte att läsa', 'Försök igen, gärna med mer ljus och hela lappen i bild.', 'empty');
+  if (!text) throw new AppError('Receptet gick inte att läsa', msg.empty, 'empty');
   let r;
   try { r = JSON.parse(text); } catch (e) {
     throw new AppError('Receptet gick inte att läsa', 'Svaret blev konstigt. Försök igen.', 'parse');
   }
   if (r.isRecipe === false || !String(r.title || '').trim()) {
-    throw new AppError('Hittade inget recept på bilden', 'Försök igen med mer ljus och hela lappen i bild.', 'norecipe');
+    throw new AppError(msg.norecipe[0], msg.norecipe[1], 'norecipe');
   }
   const clean = (a) => (Array.isArray(a) ? a : []).map((s) => String(s).trim()).filter(Boolean);
   return {
@@ -654,9 +690,10 @@ function photoViewer(photos) {
   el.addEventListener('click', (e) => { if (e.target.closest('[data-close]')) closeOverlay(el); });
 }
 
-function busyScreen(photo, onCancel) {
+function busyScreen(photo, onCancel, pages = 1) {
   const el = overlay(`
-    <img src="${blobUrl(photo)}" alt="">
+    ${photo ? `<img src="${blobUrl(photo)}" alt="">` : `<div class="cat-badge busy-link">${ui('link', 46)}</div>`}
+    ${pages > 1 ? `<p class="lead" style="margin:0">${pages} sidor</p>` : ''}
     <div class="spinner" aria-hidden="true"></div>
     <h1 style="text-align:center">Läser receptet …</h1>
     <p class="lead" id="busy-text" style="text-align:center">Det brukar ta några sekunder.<br>Du kan lägga ifrån dig lappen.</p>
@@ -740,7 +777,8 @@ function renderHome() {
         <button class="btn btn-primary" data-act="camera">${ui('camera', 34)}Fota recept</button>
         <div class="small-links">
           <a class="link-btn" href="#/ny">Skriv in ett recept själv</a>
-          <button class="link-btn" data-act="album">Välj bild från album</button>
+          <button class="link-btn" data-act="album">Välj bilder från album</button>
+          <button class="link-btn" data-act="link">Lägg in från en länk</button>
         </div>
       </div>
     </div>`;
@@ -830,7 +868,8 @@ function renderRecipe(id) {
         ${isMine(r) ? '' : `<span class="muted">Från ${esc(r.ownerName)}</span>`}
         <h1>${highlightUnclear(r.title || 'Namnlöst recept')}</h1>
       </div>
-      ${photoCount ? `<button class="btn" data-act="show-photos">${ui('image')}Visa originallappen</button>` : ''}
+      ${photoCount ? `<button class="btn" data-act="show-photos">${ui('image')}${r.source ? 'Visa bilden' : photoCount > 1 ? `Visa originallapparna (${photoCount})` : 'Visa originallappen'}</button>` : ''}
+      ${r.source ? `<a class="btn" href="${esc(r.source)}" target="_blank" rel="noopener noreferrer">${ui('external-link')}Öppna receptets webbsida</a>` : ''}
       ${'wakeLock' in navigator ? `<div class="wake-note">${ui('sun', 22)}Skärmen hålls tänd medan receptet är öppet</div>` : ''}
       ${ingHtml ? `<div class="card">
         <div class="ing-head"><h2>Ingredienser</h2><button class="link-btn" data-act="reset-used" ${used.length ? '' : 'hidden'}>Visa alla igen</button></div>
@@ -948,24 +987,53 @@ async function recipeMenu() {
 /* ================= Fota och läsa ================= */
 let readController = null;
 
-async function handlePhoto(file, { addToDraft = false } = {}) {
-  if (!file) return;
-  let photo;
-  try { photo = await shrinkImage(file); } catch (e) {
-    return infoDialog('Bilden gick inte att öppna', 'Försök ta ett nytt foto.');
+async function shrinkAll(files) {
+  const out = [];
+  for (const f of files) {
+    try { out.push(await shrinkImage(f)); } catch (e) { /* hoppa över bilder som inte går att öppna */ }
   }
-  const photos = addToDraft && draft ? [...draft.photos, photo] : [photo];
-  await readPhotos(photos, { keepDraft: addToDraft });
+  if (files.length && !out.length) infoDialog('Bilden gick inte att öppna', 'Försök ta ett nytt foto.');
+  return out;
+}
+
+/* Ett recept kan ligga på flera sidor. Efter varje foto frågar appen om det finns fler, och läser sedan alla på en gång. */
+let collecting = []; // sidor som har fotats men inte lästs än
+
+async function collectPages(added) {
+  collecting = [...collecting, ...added].slice(0, MAX_PAGES);
+  if (!collecting.length) return;
+  const n = collecting.length;
+  const full = n >= MAX_PAGES;
+  const thumbs = `<div class="page-thumbs">${collecting.map((p, i) =>
+    `<figure><img src="${blobUrl(p)}" alt=""><figcaption>Sida ${i + 1}</figcaption></figure>`).join('')}</div>
+    ${full ? `<p class="small muted" style="margin:0">Det går att läsa ${MAX_PAGES} sidor på en gång.</p>` : ''}`;
+  const v = await sheet(n === 1 ? 'Har receptet fler sidor?' : `${n} sidor. Finns det fler?`, [
+    { label: 'Nej, läs receptet', icon: 'check', value: 'read', cls: 'btn-primary' },
+    ...(full ? [] : [
+      { label: 'Ja, fota nästa sida', icon: 'camera', value: 'camera' },
+      { label: 'Ja, välj från album', icon: 'images', value: 'album' },
+    ]),
+  ], thumbs);
+  if (v === 'read') {
+    const photos = collecting;
+    collecting = [];
+    return readPhotos(photos);
+  }
+  if (v === 'camera' || v === 'album') {
+    pendingPhotoMode = 'more';
+    return $(v === 'camera' ? '#camera-input' : '#album-input').click();
+  }
+  collecting = []; // Stäng = börja om
 }
 
 async function readPhotos(photos, { keepDraft = false } = {}) {
   readController = new AbortController();
-  const busy = busyScreen(photos[photos.length - 1], () => readController && readController.abort());
+  const busy = busyScreen(photos[photos.length - 1], () => readController && readController.abort(), photos.length);
   try {
     const result = await readRecipeFromPhotos(photos, readController.signal);
     closeOverlay(busy);
     const base = keepDraft && draft ? draft : {};
-    draft = { ...base, ...result, photos, fromPhoto: true, mode: 'granska', dirty: true };
+    draft = { ...base, ...result, photos, fromPhoto: true, fromLink: false, source: base.source || '', mode: 'granska', dirty: true };
     if (location.hash === '#/granska') renderEditor('granska'); else go('#/granska');
   } catch (e) {
     closeOverlay(busy);
@@ -987,9 +1055,75 @@ async function readPhotos(photos, { keepDraft = false } = {}) {
   }
 }
 
+/* ================= Recept från en länk ================= */
+function linkDialog() {
+  return new Promise((resolve) => {
+    const canPaste = !!(navigator.clipboard && navigator.clipboard.readText);
+    const el = overlay(`
+      <form class="dialog" novalidate role="dialog" aria-modal="true" aria-labelledby="dlg-t">
+        <div class="round" aria-hidden="true">${ui('link', 32)}</div>
+        <h2 id="dlg-t">Recept från en länk</h2>
+        <p>Kopiera länken till receptet, till exempel i Safari, och klistra in den här.</p>
+        <label class="lbl sr-only" for="dlg-in">Länk</label>
+        <input id="dlg-in" class="field" type="url" inputmode="url" placeholder="https://…" autocomplete="off" autocapitalize="off" spellcheck="false">
+        ${canPaste ? `<button class="btn" type="button" data-paste>${ui('clipboard-paste')}Klistra in</button>` : ''}
+        <button class="btn btn-primary" type="submit">${ui('check')}Läs receptet</button>
+        <button class="btn" type="button" data-cancel>Avbryt</button>
+      </form>`, 'scrim center');
+    const input = $('#dlg-in', el);
+    const done = (v) => { closeOverlay(el); resolve(v); };
+    $('form', el).addEventListener('submit', (e) => {
+      e.preventDefault();
+      const m = /https?:\/\/[^\s<>"]+/i.exec(input.value) || (/^[\w-]+(\.[\w-]+)+(\/\S*)?$/.test(input.value.trim()) ? [`https://${input.value.trim()}`] : null);
+      if (!m) { input.classList.add('need'); input.focus(); toast('Klistra in en länk som börjar med https://'); return; }
+      done(m[0]);
+    });
+    const paste = $('[data-paste]', el);
+    if (paste) paste.addEventListener('click', async () => {
+      try { input.value = (await navigator.clipboard.readText()).trim(); input.classList.remove('need'); } catch (e) { input.focus(); toast('Håll fingret i rutan och välj Klistra in'); }
+    });
+    $('[data-cancel]', el).addEventListener('click', () => done(null));
+    setTimeout(() => input.focus(), 50);
+  });
+}
+
+async function readLink(url) {
+  readController = new AbortController();
+  const signal = readController.signal;
+  const busy = busyScreen(null, () => readController && readController.abort());
+  try {
+    const page = await apiJson('/api/link', { method: 'POST', json: { url }, signal });
+    let photos = [];
+    if (page.image) {
+      try { photos = [await shrinkImage(await base64ToBlob(page.image.data, page.image.type))]; } catch (e) { /* utan bild */ }
+    }
+    const result = await readRecipeFromLink(page, signal);
+    closeOverlay(busy);
+    draft = { ...emptyDraft(), ...result, photos, source: page.url, fromLink: true, fromPhoto: false, mode: 'granska', dirty: true };
+    if (location.hash === '#/granska') renderEditor('granska'); else go('#/granska');
+  } catch (e) {
+    closeOverlay(busy);
+    if (e.name === 'AbortError') return;
+    const err = e instanceof AppError ? e : new AppError('Något gick fel', String(e.message || e), 'other');
+    if (err.title === 'Något gick fel') err.title = 'Sidan gick inte att läsa';
+    const v = await infoDialog(err.title, err.text, [
+      ...(['offline', 'server', 'empty', 'parse', 'nomodel'].includes(err.kind) ? [{ label: 'Försök igen', value: 'retry', cls: 'btn-dark' }] : []),
+      { label: 'Skriv in receptet själv', value: 'manual' },
+      { label: 'Avbryt', value: null },
+    ]);
+    if (v === 'retry') return readLink(url);
+    if (v === 'manual') {
+      draft = { ...emptyDraft({ source: url }), mode: 'ny', dirty: true };
+      if (location.hash === '#/ny') renderEditor('ny'); else go('#/ny');
+    }
+  } finally {
+    readController = null;
+  }
+}
+
 /* ================= Redigera (granska / nytt / ändra) ================= */
 function emptyDraft(extra = {}) {
-  return { title: '', category: '', categoryIcon: '', servings: '', ingredients: [], steps: [], notes: '', photos: [], fromPhoto: false, dirty: false, ...extra };
+  return { title: '', category: '', categoryIcon: '', servings: '', ingredients: [], steps: [], notes: '', photos: [], source: '', fromPhoto: false, fromLink: false, dirty: false, ...extra };
 }
 
 async function startEdit(id) {
@@ -1003,12 +1137,13 @@ async function startEdit(id) {
 }
 
 function renderEditor(mode) {
-  if (mode === 'granska' && (!draft || !draft.fromPhoto)) return go('#/', true);
-  if (mode === 'ny' && (!draft || draft.id || draft.fromPhoto || draft.mode !== 'ny')) draft = { ...emptyDraft(), mode: 'ny' };
+  if (mode === 'granska' && (!draft || !(draft.fromPhoto || draft.fromLink))) return go('#/', true);
+  if (mode === 'ny' && (!draft || draft.id || draft.fromPhoto || draft.fromLink || draft.mode !== 'ny')) draft = { ...emptyDraft(), mode: 'ny' };
   draft.mode = mode;
   const d = draft;
   const heading = mode === 'granska' ? 'Stämmer det?' : mode === 'ny' ? 'Nytt recept' : 'Ändra receptet';
-  const lead = mode === 'granska' ? 'Jämför med lappen. Tryck i texten om något behöver ändras.'
+  const lead = mode === 'granska' && d.fromLink ? 'Kolla att allt kom med. Tryck i texten om något behöver ändras.'
+    : mode === 'granska' ? 'Jämför med lappen. Tryck i texten om något behöver ändras.'
     : mode === 'ny' ? 'Skriv in receptet själv. Du behöver inte fylla i allt.' : 'Tryck i texten för att ändra.';
   const back = mode === 'andra' ? `#/recept/${encodeURIComponent(d.id)}` : '#/';
 
@@ -1023,6 +1158,7 @@ function renderEditor(mode) {
         <p class="lead">${lead}</p>
       </div>
 
+      ${d.source ? `<p class="source-line">${ui('link', 20)}<span>Från <a href="${esc(d.source)}" target="_blank" rel="noopener noreferrer">${esc(hostOf(d.source))}</a></span></p>` : ''}
       <div class="photos" id="photo-area"></div>
 
       <div class="stack">
@@ -1099,6 +1235,8 @@ function renderEditor(mode) {
   });
 }
 
+function hostOf(url) { try { return new URL(url).hostname.replace(/^www\./, ''); } catch (e) { return url; } }
+
 function markField(el) { el.classList.toggle('warn', hasUnclear(el.value)); }
 
 function renderPhotoArea() {
@@ -1114,7 +1252,7 @@ function renderPhotoArea() {
     <div class="photo-actions">
       <button class="btn" data-act="show-draft-photos">${ui('image', 22)}${p.length > 1 ? `Visa fotona (${p.length})` : 'Visa fotot stort'}</button>
       ${draft.fromPhoto
-        ? `<button class="btn" data-act="add-page">${ui('camera', 22)}Fota baksidan</button>`
+        ? (p.length < MAX_PAGES ? `<button class="btn" data-act="add-page">${ui('camera', 22)}Lägg till en sida</button>` : '')
         : `<button class="btn" data-act="add-photo">${ui('camera', 22)}Lägg till foto</button>`}
     </div>`;
 }
@@ -1219,6 +1357,7 @@ async function saveDraft() {
     steps: d.steps.map((s) => s.trim()).filter(Boolean),
     notes: (d.notes || '').trim(),
     photos: d.photos || [],
+    source: d.source || '',
     createdAt: existing ? existing.createdAt : now,
     updatedAt: now,
   };
@@ -1446,8 +1585,9 @@ async function restoreBackup(file) {
 
 /* ================= Händelser ================= */
 const actions = {
-  camera: () => { draft = null; $('#camera-input').click(); },
-  album: () => { draft = null; $('#album-input').click(); },
+  camera: () => { draft = null; collecting = []; $('#camera-input').click(); },
+  album: () => { draft = null; collecting = []; $('#album-input').click(); },
+  link: async () => { const url = await linkDialog(); if (url) { draft = null; readLink(url); } },
   'clear-search': () => { homeQuery = ''; const i = $('#search'); i.value = ''; i.dispatchEvent(new Event('input')); i.focus(); },
   'recipe-menu': recipeMenu,
   'show-photos': async () => {
@@ -1458,7 +1598,15 @@ const actions = {
   join: joinFamily,
   invite: shareInvite,
   'show-draft-photos': () => draft && photoViewer(draft.photos),
-  'add-page': () => { pendingPhotoMode = 'page'; $('#camera-input').click(); },
+  'add-page': async () => {
+    const v = await sheet('Lägg till en sida', [
+      { label: 'Fota sidan', icon: 'camera', value: 'camera' },
+      { label: 'Välj från album', icon: 'images', value: 'album' },
+    ], '<p class="small muted" style="margin:0">Hela receptet läses om med alla sidor.</p>');
+    if (!v) return;
+    pendingPhotoMode = 'page';
+    $(v === 'camera' ? '#camera-input' : '#album-input').click();
+  },
   'add-photo': async () => {
     const v = await sheet('Lägg till foto', [
       { label: 'Ta ett foto', icon: 'camera', value: 'camera' },
@@ -1490,7 +1638,7 @@ const actions = {
   restore: () => $('#backup-input').click(),
 };
 
-let pendingPhotoMode = null; // null = nytt recept, 'page' = fler sidor, 'attach' = bara bifoga
+let pendingPhotoMode = null; // null = nytt recept, 'more' = fler sidor innan läsning, 'page' = fler sidor efter läsning, 'attach' = bara bifoga
 
 document.addEventListener('click', (e) => {
   const el = e.target.closest('[data-act]');
@@ -1500,20 +1648,28 @@ document.addEventListener('click', (e) => {
 });
 
 async function onPhotoPicked(input) {
-  const file = input.files && input.files[0];
+  const files = [...(input.files || [])];
   input.value = '';
   const mode = pendingPhotoMode;
   pendingPhotoMode = null;
-  if (!file) return;
-  if (mode === 'attach' && draft) {
-    try {
-      draft.photos = [...draft.photos, await shrinkImage(file)];
-      draft.dirty = true;
-      renderPhotoArea();
-    } catch (e) { infoDialog('Bilden gick inte att öppna', 'Försök igen.'); }
+  if (!files.length) {
+    if (mode === 'more' && collecting.length) collectPages([]); // tillbaka till frågan om fler sidor
     return;
   }
-  await handlePhoto(file, { addToDraft: mode === 'page' });
+  const room = mode === 'more' ? MAX_PAGES - collecting.length
+    : (mode === 'page' || mode === 'attach') && draft ? MAX_PAGES - draft.photos.length : MAX_PAGES;
+  if (files.length > room) toast(`Högst ${MAX_PAGES} bilder i ett recept`);
+  const photos = await shrinkAll(files.slice(0, Math.max(room, 0)));
+  if (!photos.length) return;
+  if (mode === 'attach' && draft) {
+    draft.photos = [...draft.photos, ...photos];
+    draft.dirty = true;
+    renderPhotoArea();
+    return;
+  }
+  if (mode === 'page' && draft) return readPhotos([...draft.photos, ...photos], { keepDraft: true });
+  if (mode !== 'more') collecting = [];
+  await collectPages(photos);
 }
 $('#camera-input').addEventListener('change', (e) => onPhotoPicked(e.target));
 $('#album-input').addEventListener('change', (e) => onPhotoPicked(e.target));

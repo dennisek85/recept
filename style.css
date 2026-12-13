@@ -275,6 +275,7 @@ select.field { appearance: none; -webkit-appearance: none; background-image: non
 .sheet .grab { align-self: center; width: 48px; height: 5px; border-radius: 3px; background: #D9D0C2; }
 .sheet .btn { justify-content: flex-start; background: var(--bg); min-height: 68px; }
 .sheet .btn.btn-dark { justify-content: center; background: var(--text); }
+.sheet .btn.btn-primary { justify-content: center; background: var(--accent); border-color: var(--accent); color: #fff; min-height: 72px; font-size: 1.2rem; }
 .dialog {
   width: 100%; max-width: 440px;
   background: var(--card); border-radius: 24px;
@@ -330,3 +331,13 @@ select.field { appearance: none; -webkit-appearance: none; background-image: non
 .sync-status { display: flex; align-items: flex-start; gap: 8px; margin: 0; }
 .sync-status .ic { flex: none; margin-top: 2px; }
 div.list-item { cursor: default; }
+
+/* Flera sidor och länkar */
+.page-thumbs { display: flex; gap: 10px; overflow-x: auto; padding: 4px 2px 8px; }
+.page-thumbs figure { margin: 0; flex: none; text-align: center; }
+.page-thumbs img { width: 84px; height: 108px; object-fit: cover; border-radius: 8px; border: 2px solid var(--line, #E4DCCF); display: block; }
+.page-thumbs figcaption { font-size: 0.85rem; color: var(--muted); margin-top: 4px; }
+.busy .busy-link { width: 96px; height: 96px; border-radius: 24px; }
+.source-line { display: flex; align-items: center; gap: 8px; margin: 0; color: var(--muted); overflow-wrap: anywhere; }
+.source-line .ic { flex: none; }
+a.btn { text-decoration: none; }

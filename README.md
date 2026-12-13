@@ -7,6 +7,8 @@ En enkel receptapp för mobilen. Fota ett handskrivet recept, så läser Gemini 
 ## Så fungerar det
 
 - **Fota recept:** fotot skickas till Gemini, som skriver av receptet: titel, ingredienser, steg, anteckningar, kategori och en ikon. Ord som inte går att läsa markeras med rött så att man kan rätta dem innan man sparar.
+- **Flera sidor blir ett recept:** efter varje foto frågar appen *Har receptet fler sidor?* Man kan fota nästa sida eller välja flera bilder ur albumet på en gång (högst 6). Alla sidor läses tillsammans till ett recept. I granskningen kan man lägga till en sida till, och då läses receptet om.
+- **Recept från en länk:** *Lägg in från en länk* på startsidan. Klistra in länken till en receptsida; servern hämtar sidan (helst sajtens inbyggda receptdata, annars sidans text) och Gemini gör ett svenskt recept av den, med amerikanska mått omräknade. Receptets bild sparas som foto och receptet får en knapp till webbsidan. Sajter som stänger ute appen ger ett tydligt felmeddelande.
 - **Kategorier skapas automatiskt** utifrån recepten. Gemini väljer i första hand en kategori som redan finns. Ikonen väljs ur ett 50-tal matikoner från [Lucide](https://lucide.dev) som ingår i appen.
 - **Familjen delar recept:** alla som har inbjudningskoden ser samma recept, och alla kan lägga till, ändra och ta bort recept. Det finns inga namn eller egna konton.
 - **Sparas på servern och i telefonen:** servern (Vercel Blob) är den riktiga kopian, telefonen har en kopia för fart och för att fungera utan nät. Ändringar utan nät skickas av sig själva senare.
@@ -65,7 +67,8 @@ Appen använder `gemini-flash-latest`. Om den inte har svarat inom 30 sekunder, 
 | `sw.js` | Service worker, gör att appen startar utan nät |
 | `manifest.webmanifest`, `img/` | Hemskärmsikon och appnamn |
 | `fonts/` | Typsnittet Atkinson Hyperlegible |
-| `api/` | Serverfunktioner på Vercel: `join`, `sync`, `recipe`, `category`, `photo`, `gemini`, `status` |
+| `api/` | Serverfunktioner på Vercel: `join`, `sync`, `recipe`, `category`, `photo`, `gemini`, `link`, `status` |
+| `server/link.js` | Hämtar receptsidor säkert (inga interna adresser) och plockar ut receptet |
 | `server/lib.js` | Gemensam serverkod: inloggning med signerade medlemsnycklar, lagring i Vercel Blob |
 | `dev/server.js` | Lokal testserver (`npm run dev`), sparar i en mapp i stället för Vercel Blob |
 
